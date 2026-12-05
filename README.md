@@ -2,7 +2,7 @@
 
 Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.1 - beta
+- **Version:** 0.2.1.1 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
@@ -264,9 +264,16 @@ Each increment gets its own 0.1.x release and installer, so 0.2.0 is not one ris
 - **Problems** tab: runs the verification command and parses `file:line: message` output; clicking opens the file.
 - **Terminal**: real ConPTY PowerShell session (portable-pty), interactive input, resize and restart. PTY test passes.
 
-### Not yet in 0.2.1
+### Shipped in 0.2.1.1 — LSP
 
-- A true LSP client (initialize/didOpen/publishDiagnostics, go-to-line); Problems currently parses verification output.
+- **True stdio LSP client** (`lsp.rs`): starts one language server per chat, performs `initialize`/`initialized`, opens project files with `didOpen` and caches `publishDiagnostics`.
+- Presets: Rust (`rust-analyzer`), TypeScript (`typescript-language-server --stdio`), Python (`pylsp`) and custom command via `settings["lsp.command"]`. Language servers are not bundled; if one is missing, the UI reports it.
+- Problems tab: start/stop LSP, scan project files, show live diagnostics with severity, line:column and click-to-open file. The old verification-output parsing remains as a fallback when LSP is off.
+
+### Not yet in 0.2.1.1
+
+- Go-to-line inside the file viewer (clicking a diagnostic opens the file, not the exact line).
+- `didChange` after patches, so diagnostics refresh only after reopening or restarting LSP.
 - Git diff viewer, branch switch UI, stage-all and richer conflict handling.
 - Automatic verification retry loop (run → feed model → fix → retry) with iteration cap.
 - Granular permissions (allow for session/project/tool/command) and persistent agent session state.

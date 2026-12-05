@@ -38,7 +38,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api, type Checkpoint, type GitFile, type PlanItem, type WorkspaceEntry, type WorkspaceHit, type WorkspaceInfo } from "../lib/api";
+import { api, type Checkpoint, type GitFile, type LspDiagnostic, type PlanItem, type WorkspaceEntry, type WorkspaceHit, type WorkspaceInfo } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { modelDisplayName } from "../lib/modelNames";
 import {
@@ -46,7 +46,7 @@ import {
   type DockTab,
   type DockTabKind,
 } from "../store";
-import { Button, cx, IconButton, Input } from "./ui";
+import { Button, cx, IconButton, Input, Select } from "./ui";
 
 function dockTabIcon(kind: DockTabKind): ReactNode {
   switch (kind) {
@@ -1918,6 +1918,52 @@ export function ProblemsPanel({ tab }: { tab: DockTab }) {
   const [problems, setProblems] = useState<Problem[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [language, setLanguage] = useState("rust");
+  const [lspOn, setLspOn] = useState(false);
+  const [lspDiags, setLspDiags] = useState<LspDiagnostic[]>([]);
+
+  const refreshLsp = async () => {
+    if (!activeId) return;
+    try {
+      setLspDiags(await api.lspDiagnostics(activeId));
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const startLsp = async () => {
+    if (!activeId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.lspStart(activeId, language);
+      setLspOn(true);
+      const entries = await api.workspaceList(activeId, null, 6);
+      const extensions: Record<string, string[]> = {
+        rust: ["rs"],
+        typescript: ["ts", "tsx", "js", "jsx"],
+        python: ["py"],
+      };
+      const allowed = extensions[language] ?? [];
+      for (const entry of entries.filter((e) => !e.isDir).slice(0, 60)) {
+        if (allowed.some((ext) => entry.relative.toLowerCase().endsWith(`.${ext}`))) {
+          await api.lspOpen(activeId, entry.relative).catch(() => undefined);
+        }
+      }
+      await refreshLsp();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stopLsp = async () => {
+    if (!activeId) return;
+    await api.lspStop(activeId).catch(() => undefined);
+    setLspOn(false);
+    setLspDiags([]);
+  };
 
   const run = async () => {
     if (!activeId) return;
@@ -1954,15 +2000,54 @@ export function ProblemsPanel({ tab }: { tab: DockTab }) {
           {busy ? t("dock.terminal.running") : t("verify.run")}
         </Button>
       </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border)] px-2 py-1.5">
+        <Select value={language} onChange={(e) => setLanguage(e.target.value)} className="h-7 text-[11px]" autoWidth minWidth={110}>
+          <option value="rust">Rust (rust-analyzer)</option>
+          <option value="typescript">TypeScript</option>
+          <option value="python">Python (pylsp)</option>
+          <option value="custom">Custom</option>
+        </Select>
+        <Button size="sm" variant={lspOn ? "danger" : "subtle"} disabled={!activeId || busy} onClick={() => void (lspOn ? stopLsp() : startLsp())}>
+          {lspOn ? t("problems.lspStop") : t("problems.lspStart")}
+        </Button>
+        {lspOn && (
+          <Button size="sm" variant="ghost" onClick={() => void refreshLsp()}>
+            {t("workspace.refresh")}
+          </Button>
+        )}
+      </div>
       {error && <p className="border-b border-[var(--border)] px-3 py-1.5 text-[11px] text-[var(--danger)]">{error}</p>}
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
-        {problems === null && !busy && (
+        {lspOn && lspDiags.length === 0 && (
+          <p className="px-2 py-6 text-center text-[12px] text-[var(--text-faint)]">
+            {t("problems.lspEmpty")}
+          </p>
+        )}
+        {lspOn && lspDiags.map((diag, index) => (
+          <button
+            key={`lsp-${index}`}
+            onClick={() => openTab("file", { path: diag.path, title: diag.path.split(/[\\/]/).pop() ?? diag.path })}
+            className="flex w-full items-start gap-2 rounded-md px-2 py-1 text-left hover:bg-[var(--bg-hover)]"
+            title={`${diag.path}:${diag.line}:${diag.character}`}
+          >
+            <span className="shrink-0 font-mono text-[10px] text-[var(--text-faint)]">
+              {diag.line}:{diag.character}
+            </span>
+            <span className={cx("min-w-0 flex-1 text-[11px]", diag.severity === 1 ? "text-[var(--danger)]" : "text-[var(--text)]")}>
+              {diag.message}
+            </span>
+            <span className="max-w-[120px] shrink-0 truncate font-mono text-[10px] text-[var(--text-faint)]">
+              {diag.path.split(/[\\/]/).pop()}
+            </span>
+          </button>
+        ))}
+        {!lspOn && problems === null && !busy && (
           <p className="px-2 py-6 text-center text-[12px] text-[var(--text-faint)]">{t("problems.hint")}</p>
         )}
-        {problems?.length === 0 && (
+        {!lspOn && problems?.length === 0 && (
           <p className="px-2 py-6 text-center text-[12px] text-[var(--text-faint)]">{t("problems.none")}</p>
         )}
-        {problems?.map((problem, index) => (
+        {!lspOn && problems?.map((problem, index) => (
           <button
             key={index}
             onClick={() => {

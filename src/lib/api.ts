@@ -869,6 +869,16 @@ export const api = {
   gitRestore: (conversationId: string, path: string) =>
     invoke<void>("git_restore", { conversationId, path }),
 
+  lspStart: (conversationId: string, language: string) =>
+    invoke<string>("lsp_start", { conversationId, language }),
+  lspStop: (conversationId: string) => invoke<void>("lsp_stop", { conversationId }),
+  lspStatus: (conversationId: string) =>
+    invoke<boolean>("lsp_status", { conversationId }),
+  lspOpen: (conversationId: string, path: string) =>
+    invoke<void>("lsp_open", { conversationId, path }),
+  lspDiagnostics: (conversationId: string) =>
+    invoke<LspDiagnostic[]>("lsp_diagnostics", { conversationId }),
+
   terminalRun: (command: string, cwd: string | null) =>
     invoke<TerminalResult>("terminal_run", { command, cwd }),
   ptyOpen: (id: string, cwd: string | null) =>
@@ -954,3 +964,10 @@ export type GitFile = { path: string; index: string; worktree: string };
 export type GitBranches = { current: string; branches: string[] };
 export type PlanItem = { text: string; done: boolean };
 export type VerifyResult = { stdout: string; stderr: string; code: number; durationMs: number };
+export type LspDiagnostic = {
+  path: string;
+  line: number;
+  character: number;
+  message: string;
+  severity: number;
+};

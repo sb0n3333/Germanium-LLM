@@ -13,6 +13,7 @@ mod host;
 mod image;
 mod integrations;
 mod knowledge;
+mod lsp;
 mod mcp;
 mod memory;
 mod patch;
@@ -203,6 +204,11 @@ pub fn run() {
             git::git_branches,
             git::git_checkout,
             git::git_restore,
+            lsp::lsp_start,
+            lsp::lsp_stop,
+            lsp::lsp_status,
+            lsp::lsp_open,
+            lsp::lsp_diagnostics,
             gui::gui_list_windows,
             gui::gui_focus_window,
             gui::gui_window_action,

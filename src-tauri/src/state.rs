@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+
 use rusqlite::Connection;
 
 use crate::vertex;
@@ -15,6 +17,7 @@ pub struct AppState {
     pub pending_tools: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     pub vertex_tokens: vertex::TokenCache,
     pub pty: Arc<Mutex<HashMap<String, crate::terminal::PtySession>>>,
+    pub lsp: Arc<Mutex<HashMap<String, crate::lsp::LspSession>>>,
 }
 
 impl AppState {
@@ -22,13 +25,16 @@ impl AppState {
         Self {
             db: Arc::new(Mutex::new(db)),
             client: reqwest::Client::builder()
-                .user_agent("Germanium/0.2.1")
+                .user_agent("Germanium/0.2.1.1")
+                .connect_timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(600))
                 .build()
                 .expect("failed to build http client"),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             pending_tools: Arc::new(Mutex::new(HashMap::new())),
             vertex_tokens: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(Mutex::new(HashMap::new())),
+            lsp: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -42,6 +48,7 @@ impl AppState {
             pending_tools: self.pending_tools.clone(),
             vertex_tokens: self.vertex_tokens.clone(),
             pty: self.pty.clone(),
+            lsp: self.lsp.clone(),
         }
     }
 }

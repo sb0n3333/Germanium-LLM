@@ -502,6 +502,12 @@ pub fn cancel_chat(state: State<'_, AppState>, request_id: String) {
             flag.store(true, Ordering::SeqCst);
         }
     }
+    // Unblock any tool approval waiting on this request.
+    if let Ok(mut pending) = state.pending_tools.lock() {
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(false);
+        }
+    }
 }
 
 #[tauri::command]
@@ -1561,7 +1567,7 @@ impl StreamJob {
             return true;
         }
 
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         match self.pending_tools.lock() {
             Ok(mut map) => {
                 map.insert(call_id.to_string(), tx);
@@ -1579,11 +1585,31 @@ impl StreamJob {
             },
         );
 
-        let result = tokio::time::timeout(Duration::from_secs(300), rx).await;
-        if let Ok(mut map) = self.pending_tools.lock() {
-            map.remove(call_id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                if let Ok(mut map) = self.pending_tools.lock() {
+                    map.remove(call_id);
+                }
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                if let Ok(mut map) = self.pending_tools.lock() {
+                    map.remove(call_id);
+                }
+                return false;
+            }
+            tokio::select! {
+                result = &mut rx => {
+                    if let Ok(mut map) = self.pending_tools.lock() {
+                        map.remove(call_id);
+                    }
+                    return matches!(result, Ok(true));
+                }
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
         }
-        matches!(result, Ok(Ok(true)))
     }
 
     fn store_diff(&self, call_id: &str, diff: DiffStat) {
