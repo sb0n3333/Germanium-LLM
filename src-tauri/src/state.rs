@@ -1,0 +1,101 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::Connection;
+
+use crate::vertex;
+
+pub const KEYRING_SERVICE: &str = "com.sb0n3.germanium";
+
+pub struct AppState {
+    pub db: Arc<Mutex<Connection>>,
+    pub client: reqwest::Client,
+    pub cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub pending_tools: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    pub vertex_tokens: vertex::TokenCache,
+    pub pty: Arc<Mutex<HashMap<String, crate::terminal::PtySession>>>,
+}
+
+impl AppState {
+    pub fn new(db: Connection) -> Self {
+        Self {
+            db: Arc::new(Mutex::new(db)),
+            client: reqwest::Client::builder()
+                .user_agent("Germanium/0.2.1")
+                .build()
+                .expect("failed to build http client"),
+            cancellations: Arc::new(Mutex::new(HashMap::new())),
+            pending_tools: Arc::new(Mutex::new(HashMap::new())),
+            vertex_tokens: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Clone the shared handles so background jobs can own an `AppState`
+    /// without borrowing the Tauri-managed value.
+    pub fn snapshot(&self) -> AppState {
+        AppState {
+            db: self.db.clone(),
+            client: self.client.clone(),
+            cancellations: self.cancellations.clone(),
+            pending_tools: self.pending_tools.clone(),
+            vertex_tokens: self.vertex_tokens.clone(),
+            pty: self.pty.clone(),
+        }
+    }
+}
+
+pub const SEARCH_KEY_USER: &str = "web-search";
+
+pub fn get_search_key() -> Option<String> {
+    keyring::Entry::new(KEYRING_SERVICE, SEARCH_KEY_USER)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .filter(|k| !k.is_empty())
+}
+
+pub fn key_entry(provider_id: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, provider_id).map_err(|e| e.to_string())
+}
+
+pub fn get_api_key(provider_id: &str) -> Option<String> {
+    key_entry(provider_id)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .filter(|k| !k.is_empty())
+}
+
+fn mcp_headers_entry(server_key: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, &format!("mcp-headers:{server_key}"))
+        .map_err(|e| e.to_string())
+}
+
+pub fn get_mcp_headers(server_key: &str) -> BTreeMap<String, String> {
+    mcp_headers_entry(server_key)
+        .ok()
+        .and_then(|entry| entry.get_password().ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_mcp_headers(
+    server_key: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if headers.is_empty() {
+        delete_mcp_headers(server_key);
+        return Ok(());
+    }
+    let entry = mcp_headers_entry(server_key)?;
+    let raw = serde_json::to_string(headers).map_err(|e| e.to_string())?;
+    entry
+        .set_password(&raw)
+        .map_err(|e| format!("Could not store MCP headers: {e}"))
+}
+
+pub fn delete_mcp_headers(server_key: &str) {
+    if let Ok(entry) = mcp_headers_entry(server_key) {
+        let _ = entry.delete_credential();
+    }
+}

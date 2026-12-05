@@ -1,0 +1,3356 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::oneshot;
+
+use crate::db::{self, Attachment, DiffStat, Message, MessageStep};
+use crate::documents;
+use crate::gui;
+use crate::host;
+use crate::aimp;
+use crate::integrations;
+use crate::knowledge;
+use crate::mcp::{self, McpClient, McpToolInfo};
+use crate::memory;
+use crate::patch;
+use crate::plan;
+use crate::tools;
+use crate::sandbox::{self, SandboxSettings};
+use crate::search;
+use crate::state::{self, AppState};
+use crate::vertex;
+use crate::verify;
+use crate::workspace;
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct DeltaPayload {
+    request_id: String,
+    delta: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ReasoningPayload {
+    request_id: String,
+    delta: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct DonePayload {
+    request_id: String,
+    message: Message,
+    cancelled: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ErrorPayload {
+    request_id: String,
+    error: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ToolRequestPayload {
+    request_id: String,
+    call_id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ToolResultPayload {
+    request_id: String,
+    call_id: String,
+    name: String,
+    arguments: String,
+    output: String,
+    denied: bool,
+    duration_ms: i64,
+    diff: Option<DiffStat>,
+}
+
+pub const EVT_DELTA: &str = "chat://delta";
+pub const EVT_REASONING: &str = "chat://reasoning";
+pub const EVT_TOOL_REQUEST: &str = "chat://tool-request";
+pub const EVT_TOOL_RESULT: &str = "chat://tool-result";
+pub const EVT_DONE: &str = "chat://done";
+pub const EVT_ERROR: &str = "chat://error";
+
+pub const DIALOG_PROMPT: &str = "You are Germanium, a helpful and friendly assistant running in Dialog mode. \
+Hold a natural conversation with the user. Answer clearly and concisely, explain when it helps, and ask \
+a short clarifying question if the request is ambiguous. When a tool is available, prefer it over guessing: \
+use web search for current facts and cite the URLs, and use the other listed tools when they genuinely help. \
+The capabilities section below is authoritative. Never claim that a listed tool is unavailable, and never \
+invent tool results or sources.";
+
+pub const AGENT_PROMPT: &str = "You are Germanium, an autonomous technical assistant running in Agent mode. \
+You help with programming, debugging, research and multi-step tasks. Work step by step: understand the goal, \
+plan briefly, use the available tools when they add real value, verify the result, and then report concrete \
+findings. Prefer precise technical answers, include complete code blocks when relevant, and cite the URLs you \
+used for web results. The capabilities section below is authoritative: never claim that a listed tool is \
+unavailable. Never invent tool output, file contents or sources. If a task cannot be completed with the \
+available tools, say exactly what is missing.";
+
+struct McpBinding {
+    label: String,
+    exposed_name: String,
+    tool_name: String,
+    client: Arc<tokio::sync::Mutex<McpClient>>,
+}
+
+struct SearchToolConfig {
+    provider: String,
+    key: String,
+    searxng_url: String,
+    yandex_folder: String,
+}
+
+#[tauri::command]
+pub async fn send_chat(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    content: String,
+    request_id: String,
+    attachments: Vec<Attachment>,
+    confirm_mode: String,
+    parent_id: Option<String>,
+) -> Result<(), String> {
+    let conv = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        db::get_conversation(&conn, &conversation_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "conversation not found".to_string())?
+    };
+
+    let provider_id = conv
+        .provider_id
+        .clone()
+        .ok_or_else(|| "no_provider".to_string())?;
+    let model = conv
+        .model
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .ok_or_else(|| "no_model".to_string())?;
+
+    let provider = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        db::get_provider(&conn, &provider_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "provider not found".to_string())?
+    };
+
+    if provider.kind != "openai"
+        && provider.kind != "anthropic"
+        && provider.kind != "gemini"
+        && provider.kind != "vertex"
+    {
+        return Err(format!(
+            "provider kind '{}' is not implemented yet",
+            provider.kind
+        ));
+    }
+
+    let vertex_config = if provider.kind == "vertex" {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        Some(
+            vertex::load_config(&conn, &provider_id)
+                .ok_or_else(|| "the Vertex AI provider is not configured".to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let api_key = state::get_api_key(&provider_id);
+
+    let (vision, tools_supported, reasoning_supported) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        db::model_capabilities(&conn, &provider_id, &model).unwrap_or((true, true, true))
+    };
+    let max_output = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        db::model_limits(&conn, &provider_id, &model).and_then(|(_, output)| output)
+    };
+    let reasoning_effort = if reasoning_supported {
+        conv.reasoning_effort.clone().filter(|e| e != "off")
+    } else {
+        None
+    };
+
+    let tool_settings = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        tools::effective(&conn, conv.tool_state.as_deref())
+    };
+
+    let search_tool = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let provider_name = db::get_setting(&conn, "search.provider")
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "duckduckgo".to_string());
+        let searxng_url = db::get_setting(&conn, "search.searxng_url")
+            .unwrap_or_else(|| search::DEFAULT_SEARXNG_URL.to_string());
+        let yandex_folder =
+            db::get_setting(&conn, "search.yandex_folder").unwrap_or_default();
+        let key = state::get_search_key();
+        let ready = tools_supported
+            && tool_settings.web_search
+            && search::is_ready(&provider_name, key.is_some(), &searxng_url)
+            && (provider_name != "yandex" || !yandex_folder.trim().is_empty());
+        if ready {
+            let key_value = if search::is_keyless(&provider_name) {
+                String::new()
+            } else {
+                key.unwrap_or_default()
+            };
+            Some(SearchToolConfig {
+                provider: provider_name,
+                key: key_value,
+                searxng_url,
+                yandex_folder,
+            })
+        } else {
+            None
+        }
+    };
+
+    let sandbox = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let cfg = sandbox::load(&conn);
+        (tools_supported && tool_settings.sandbox && cfg.ready()).then_some(cfg)
+    };
+
+    let host = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let cfg = host::load(&conn);
+        (tools_supported && tool_settings.host && cfg.ready()).then_some(cfg)
+    };
+
+    let gui_enabled = tools_supported && tool_settings.gui;
+
+    let workspace_root = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        workspace::load_root(&conn, Some(&conversation_id))
+    };
+
+    let aimp_enabled = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        integrations::load(&conn).aimp_enabled
+    } && conv.mode == "agent";
+
+    let memory_enabled = tool_settings.memory;
+    let memory_tools = tools_supported && memory_enabled;
+    let memory_prompt = if memory_enabled {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        memory::prompt_section(&conn)
+    } else {
+        None
+    };
+
+    let knowledge_prompt = match conv.knowledge_base_id.as_deref() {
+        Some(base_id) => knowledge::prompt_section(&state, base_id, &content).await,
+        None => None,
+    };
+
+    let mut mcp_bindings: Vec<McpBinding> = Vec::new();
+    let mut mcp_tools: Vec<McpToolInfo> = Vec::new();
+    if tools_supported && tool_settings.mcp {
+        let servers = {
+            let conn = state.db.lock().map_err(|e| e.to_string())?;
+            mcp::load_with_secrets(&conn)
+        };
+        for config in servers.into_iter().filter(|s| s.enabled) {
+            let mut client = match McpClient::spawn(&config).await {
+                Ok(client) => client,
+                Err(_) => continue,
+            };
+            let raw_tools = match client.list_tools().await {
+                Ok(tools) => tools,
+                Err(_) => {
+                    client.shutdown().await;
+                    continue;
+                }
+            };
+            let client = Arc::new(tokio::sync::Mutex::new(client));
+            let key = if config.id.trim().is_empty() {
+                config.name.clone()
+            } else {
+                config.id.clone()
+            };
+            let label = if config.name.trim().is_empty() {
+                config.command.clone()
+            } else {
+                config.name.clone()
+            };
+            for raw in raw_tools.iter() {
+                if let Some(info) = mcp::build_tool_info(&key, &label, raw) {
+                    if config
+                        .disabled_tools
+                        .iter()
+                        .any(|tool| tool == &info.exposed_name || tool == &info.name)
+                    {
+                        continue;
+                    }
+                    mcp_bindings.push(McpBinding {
+                        label: label.clone(),
+                        exposed_name: info.exposed_name.clone(),
+                        tool_name: info.name.clone(),
+                        client: client.clone(),
+                    });
+                    mcp_tools.push(info);
+                }
+            }
+        }
+    }
+
+    let custom_prompt = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        conv.custom_prompt
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| db::assistant_prompt(&conn, conv.assistant_id.as_deref()))
+            .or_else(|| {
+                db::get_setting(&conn, "system.custom_prompt")
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .or_else(|| db::default_assistant_prompt(&conn))
+            .unwrap_or_default()
+    };
+
+    let mut system = if conv.mode == "agent" {
+        AGENT_PROMPT.to_string()
+    } else {
+        DIALOG_PROMPT.to_string()
+    };
+    if !custom_prompt.trim().is_empty() {
+        system.push_str("\n\nAdditional assistant instructions:\n");
+        system.push_str(custom_prompt.trim());
+    }
+    if let Some(section) = memory_prompt.as_ref() {
+        system.push_str(section);
+    }
+    if let Some(section) = knowledge_prompt.as_ref() {
+        system.push_str(section);
+    }
+
+    let user_message = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let parent = parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| conv.active_leaf_id.clone());
+        let message = db::insert_message(
+            &conn,
+            &conversation_id,
+            parent.as_deref(),
+            "user",
+            &content,
+            None,
+            &attachments,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        db::set_active_leaf(&conn, &conversation_id, &message.id)
+            .map_err(|e| e.to_string())?;
+        db::touch_conversation(&conn, &conversation_id).map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE conversations SET title = ?1
+             WHERE id = ?2 AND (title = 'New chat' OR title = '')",
+            rusqlite::params![make_title(&content), conversation_id],
+        )
+        .ok();
+        message
+    };
+
+    let history = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        db::list_message_path(&conn, &conversation_id).map_err(|e| e.to_string())?
+    };
+
+    let mut messages: Vec<Value> = Vec::new();
+    let summary_active = conv
+        .summary
+        .as_ref()
+        .filter(|summary| !summary.trim().is_empty())
+        .filter(|_| match (&conv.summary_upto_id, conv.summary_upto) {
+            (Some(id), _) => history.iter().any(|m| &m.id == id),
+            (None, Some(cutoff)) => history.iter().any(|m| m.created_at <= cutoff),
+            _ => true,
+        });
+    if let Some(summary) = summary_active {
+        system.push_str(
+            "\n\n## Compacted conversation context\n\
+             The following is a summary of the earlier conversation. Treat it as established context \
+             and continue from it without repeating it.\n\n",
+        );
+        system.push_str(summary.trim());
+    }
+    system.push_str(&capabilities_section(
+        search_tool.is_some(),
+        sandbox.as_ref(),
+        host.as_ref(),
+        memory_tools,
+        &mcp_tools,
+        vision,
+        tools_supported && tool_settings.read_url,
+        aimp_enabled,
+        gui_enabled,
+        workspace_root.as_deref(),
+    ));
+    if !system.trim().is_empty() {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+    let cutoff_index = conv
+        .summary_upto_id
+        .as_ref()
+        .and_then(|id| history.iter().position(|m| &m.id == id));
+    for (index, m) in history.iter().enumerate() {
+        if let Some(cutoff) = cutoff_index {
+            if index <= cutoff {
+                continue;
+            }
+        } else if conv
+            .summary_upto
+            .is_some_and(|cutoff| m.created_at <= cutoff)
+        {
+            continue;
+        }
+        if m.role == "user" {
+            if m.content.trim().is_empty() && m.attachments.is_empty() {
+                continue;
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": build_user_content(&m.content, &m.attachments, vision, &provider.kind),
+            }));
+        } else if m.role == "assistant" && !m.content.trim().is_empty() {
+            messages.push(json!({ "role": "assistant", "content": m.content }));
+        }
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = state.cancellations.lock().map_err(|e| e.to_string())?;
+        map.insert(request_id.clone(), cancel.clone());
+    }
+
+    let job = StreamJob {
+        app,
+        client: state.client.clone(),
+        db: state.db.clone(),
+        cancellations: state.cancellations.clone(),
+        pending_tools: state.pending_tools.clone(),
+        vertex_tokens: state.vertex_tokens.clone(),
+        cancel,
+        started_at: Instant::now(),
+        first_token_at: OnceLock::new(),
+        reasoning_started_at: OnceLock::new(),
+        reasoning_ms: AtomicI64::new(0),
+        steps: Mutex::new(Vec::new()),
+        tool_diffs: Mutex::new(HashMap::new()),
+        request_id,
+        conversation_id,
+        user_message_id: user_message.id,
+        base_url: provider.base_url,
+        api_key,
+        provider_kind: provider.kind,
+        provider_id,
+        vertex_config,
+        model,
+        max_output,
+        reasoning_effort,
+        temperature: conv.temperature,
+        confirm_mode,
+        search_tool,
+        sandbox,
+        host,
+        read_url: tools_supported && tool_settings.read_url,
+        memory: memory_tools,
+        aimp: aimp_enabled,
+        gui: gui_enabled,
+        workspace: workspace_root,
+        mcp_bindings,
+        mcp_tools,
+        messages,
+    };
+
+    tokio::spawn(async move { run(job).await });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_chat(state: State<'_, AppState>, request_id: String) {
+    if let Ok(map) = state.cancellations.lock() {
+        if let Some(flag) = map.get(&request_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn confirm_tool(state: State<'_, AppState>, call_id: String, allowed: bool) {
+    if let Ok(mut map) = state.pending_tools.lock() {
+        if let Some(tx) = map.remove(&call_id) {
+            let _ = tx.send(allowed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+
+    #[test]
+    fn diff_counts_insertions_and_deletions() {
+        let diff = build_diff("a\nb\nc\n", "a\nB\nc\nd\n");
+        assert_eq!(diff.added, 2);
+        assert_eq!(diff.removed, 1);
+        let joined = diff.lines.join("\n");
+        assert!(joined.contains("+B"));
+        assert!(joined.contains("-b"));
+        assert!(joined.contains("+d"));
+    }
+
+    #[test]
+    fn summary_is_capped() {
+        let value = "x".repeat(500);
+        assert_eq!(summary(&value).chars().count(), 300);
+    }
+}
+
+fn make_title(content: &str) -> String {
+    let single = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed: String = single.chars().take(48).collect();
+    if trimmed.is_empty() {
+        "New chat".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn capabilities_section(
+    search_available: bool,
+    sandbox: Option<&SandboxSettings>,
+    host_cfg: Option<&host::HostSettings>,
+    memory_enabled: bool,
+    mcp_tools: &[McpToolInfo],
+    vision: bool,
+    read_url: bool,
+    aimp_enabled: bool,
+    gui_enabled: bool,
+    workspace_root: Option<&str>,
+) -> String {
+    let mut text = String::from(
+        "\n\n## Tools and capabilities (authoritative)\n\
+         This section describes exactly what you can do in this session. It overrides assumptions from \
+         your training data. If something is listed as available, use it and never claim that it is \
+         disabled. If it is not listed, you do not have it.\n",
+    );
+
+    if search_available {
+        text.push_str(
+            "- Web search: AVAILABLE through the `web_search` tool. Use it whenever the user asks about \
+             current events, products, versions, prices, documentation or anything that may have changed. \
+             Cite the URLs returned by the tool.\n",
+        );
+    } else {
+        text.push_str("- Web search: NOT configured. You cannot search the web.\n");
+    }
+
+    if read_url {
+        text.push_str(
+            "- URL reader: AVAILABLE through the `read_url` tool. It downloads a public web page \
+             and returns its text. Use it when the user gives a specific link.\n",
+        );
+    } else {
+        text.push_str("- URL reader: disabled. You cannot fetch arbitrary links.\n");
+    }
+
+    match sandbox {
+        Some(config) => text.push_str(&format!(
+            "- Linux workspace: AVAILABLE through the `run_shell` tool. Commands run in WSL distribution \
+             `{}` inside `{}` (WSL path `{}`). Use it to read and write files, run code and tests. Output \
+             is truncated.\n",
+            config.distro,
+            config.workspace,
+            sandbox::to_wsl_path(&config.workspace)
+        )),
+        None => text.push_str(
+            "- Linux workspace: NOT configured. You cannot run shell commands or access the user's files.\n",
+        ),
+    }
+
+    match host_cfg {
+        Some(config) => {
+            text.push_str(&format!(
+                "- Windows host files: AVAILABLE through `host_list_files`, `host_read_file`, \
+                 `host_write_file` and `host_edit_file`. Prefer `host_edit_file` for small changes \
+                 to existing files. Paths are limited to these allow-listed folders: {}.\n",
+                config.folders.join(", ")
+            ));
+            text.push_str(
+                "- Windows host commands: AVAILABLE through `host_run`. It executes PowerShell on the \
+                 Windows host. Use it for code, builds and tests that need the real host instead of WSL. \
+                 Commands run inside an allow-listed folder.\n",
+            );
+        }
+        None => text.push_str(
+            "- Windows host access: NOT configured. You cannot read or write files on the Windows host \
+             and cannot run commands there. Use the Linux workspace if it is available.\n",
+        ),
+    }
+
+    if memory_enabled {
+        text.push_str(
+            "- Cross-chat memory: AVAILABLE through `memory_save`, `memory_search`, `memory_list` and \
+             `memory_delete`. Save a fact only when the user explicitly asks you to remember something; \
+             never store API keys, passwords or other secrets.\n",
+        );
+    } else {
+        text.push_str("- Cross-chat memory: disabled for this chat.\n");
+    }
+
+    match workspace_root {
+        Some(root) => text.push_str(&format!(
+            "- Project workspace: AVAILABLE at `{root}`. Use `workspace_list_files`, `workspace_search` \
+             and `workspace_read_file` to navigate it, and `host_apply_patch` to edit one or more files \
+             with a unified diff. Pass `dry_run: true` first for a preview; the patch is atomic and rolls \
+             back if any hunk fails.\n"
+        )),
+        None => text.push_str(
+            "- Project workspace: no folder selected. Ask the user to pick a project folder in the Files \
+             dock tab before editing project files.\n",
+        ),
+    }
+
+    if aimp_enabled {
+        text.push_str(
+            "- AIMP player: AVAILABLE through `aimp_now_playing` and `aimp_control`. Use it only when \
+             the user asks what is playing or asks to control the music.\n",
+        );
+    }
+
+    if gui_enabled {
+        text.push_str(
+            "- Windows GUI control: AVAILABLE through `gui_list_windows`, `gui_focus_window`, \
+             `gui_window`, `gui_screenshot`, `gui_mouse`, `gui_type` and `gui_key`. Prefer focusing a \
+             window before clicking or typing. Use physical screen pixels; `gui_screenshot` returns the \
+             virtual-screen geometry. Every action can disturb the user's desktop, so do only what the \
+             user asked.\n",
+        );
+    } else {
+        text.push_str("- Windows GUI control: disabled for this session.\n");
+    }
+
+    if mcp_tools.is_empty() {
+        text.push_str("- MCP tools: none connected.\n");
+    } else {
+        text.push_str("- MCP tools: AVAILABLE. Call them by their exact names listed below:\n");
+        for tool in mcp_tools {
+            let description = tool.description.trim();
+            if description.is_empty() {
+                text.push_str(&format!(
+                    "  - `{}` (server: {})\n",
+                    tool.exposed_name, tool.server
+                ));
+            } else {
+                text.push_str(&format!(
+                    "  - `{}` (server: {}): {}\n",
+                    tool.exposed_name, tool.server, description
+                ));
+            }
+        }
+    }
+
+    if vision {
+        text.push_str("- Image input: ENABLED. The user can attach images and you can see them.\n");
+    } else {
+        text.push_str("- Image input: disabled for the selected model.\n");
+    }
+
+    text.push_str(
+        "- Text attachments are appended to the user message.\n\
+         - You have no access beyond the tools listed above: no unrestricted network access, no file access \
+         outside the listed folders, and no GUI control unless the GUI tools are listed.\n\
+         - When the user asks what you can do, answer from this list instead of guessing.\n",
+    );
+
+    text
+}
+
+async fn fetch_url_text(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http and https URLs are supported".to_string());
+    }
+    let response = client
+        .get(parsed)
+        .header(
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
+        )
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > 3 * 1024 * 1024 {
+        return Err("the page is larger than 3 MB".to_string());
+    }
+    let body = String::from_utf8_lossy(&bytes);
+    let text = if content_type.contains("html") || content_type.contains("xml") {
+        documents::html_to_text(&body)
+    } else {
+        body.trim().to_string()
+    };
+    if text.trim().is_empty() {
+        return Err("the page has no readable text".to_string());
+    }
+    Ok(text.chars().take(120_000).collect())
+}
+
+fn audio_format(mime: &str) -> Option<&'static str> {    match mime.to_ascii_lowercase().as_str() {
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        _ => None,
+    }
+}
+
+fn build_user_content(
+    text: &str,
+    attachments: &[Attachment],
+    allow_vision: bool,
+    provider_kind: &str,
+) -> Value {
+    let mut text_part = text.to_string();
+    for a in attachments.iter().filter(|a| a.kind == "text") {
+        text_part.push_str(&format!("\n\n--- file: {} ---\n{}", a.name, a.data));
+    }
+
+    let images: Vec<&Attachment> = attachments
+        .iter()
+        .filter(|a| a.kind == "image")
+        .collect();
+    let audios: Vec<&Attachment> = attachments
+        .iter()
+        .filter(|a| a.kind == "audio")
+        .collect();
+
+    if images.is_empty() && audios.is_empty() {
+        return Value::String(text_part);
+    }
+
+    let mut parts: Vec<Value> = Vec::new();
+
+    if !images.is_empty() {
+        if allow_vision {
+            for img in &images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": img.data }
+                }));
+            }
+        } else {
+            text_part.push_str(&format!(
+                "\n\n[{} image attachment(s) omitted: this model has vision disabled]",
+                images.len()
+            ));
+        }
+    }
+
+    for audio in &audios {
+        if provider_kind == "anthropic" {
+            text_part.push_str(&format!(
+                "\n\n[audio attachment '{}' omitted: Anthropic does not support audio input]",
+                audio.name
+            ));
+            continue;
+        }
+        let Some((mime, data)) = split_data_uri(&audio.data) else {
+            continue;
+        };
+        let Some(format) = audio_format(&mime) else {
+            text_part.push_str(&format!(
+                "\n\n[audio attachment '{}' omitted: unsupported audio format]",
+                audio.name
+            ));
+            continue;
+        };
+        parts.push(json!({
+            "type": "input_audio",
+            "input_audio": { "data": data, "format": format }
+        }));
+    }
+
+    if parts.is_empty() {
+        return Value::String(text_part);
+    }
+
+    parts.insert(0, json!({ "type": "text", "text": text_part }));
+    Value::Array(parts)
+}
+
+fn tool_definitions(job: &StreamJob) -> Value {
+    let mut definitions: Vec<Value> = Vec::new();
+
+    if job.search_tool.is_some() {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search the web for up-to-date information. Use it for news, current facts, prices, documentation or anything that may have changed recently. Returns titles, URLs and snippets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "The search query"
+                        }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+    }
+
+    if job.read_url {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_url",
+                "description": "Download a web page by URL and return its readable text. Use it when the user shares a specific link. Only http and https URLs are supported.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "The absolute URL to fetch"
+                        }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }));
+    }
+
+    if job.sandbox.is_some() {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "run_shell",
+                "description": "Run a shell command inside the configured Linux workspace (WSL/Ubuntu). Use it to inspect and modify files, run builds, tests and scripts. The working directory defaults to the workspace root.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "Bash command to execute"
+                        },
+                        "workdir": {
+                            "type": "string",
+                            "description": "Optional working directory (Windows or Linux path). Defaults to the workspace root."
+                        }
+                    },
+                    "required": ["command"]
+                }
+            }
+        }));
+    }
+
+    if job.host.is_some() {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "host_list_files",
+                "description": "List files and folders on the Windows host inside the allow-listed folders. Omit the path to list the first allowed folder.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Absolute path, or a relative path inside the first allowed folder"
+                        }
+                    }
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "host_read_file",
+                "description": "Read a text file from the Windows host inside the allow-listed folders.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Absolute path, or a relative path inside the first allowed folder"
+                        }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "host_write_file",
+                "description": "Create or overwrite (or append to) a text file on the Windows host inside the allow-listed folders. The parent directory must already exist.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Absolute path, or a relative path inside the first allowed folder"
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Text to write"
+                        },
+                        "append": {
+                            "type": "boolean",
+                            "description": "Append instead of overwriting"
+                        }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "host_edit_file",
+                "description": "Replace an exact text fragment inside an existing text file on the Windows host. Prefer this over rewriting the whole file. old_string must occur once unless replace_all is true.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Absolute path, or a relative path inside the first allowed folder"
+                        },
+                        "old_string": {
+                            "type": "string",
+                            "description": "Exact text to replace, including indentation"
+                        },
+                        "new_string": {
+                            "type": "string",
+                            "description": "Replacement text"
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": "Replace every occurrence instead of requiring a unique match"
+                        }
+                    },
+                    "required": ["path", "old_string", "new_string"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "host_run",
+                "description": "Run a PowerShell command on the Windows host inside an allow-listed folder. Use it to build, test or run code that requires the real Windows environment. Output is truncated.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "PowerShell command to execute"
+                        },
+                        "workdir": {
+                            "type": "string",
+                            "description": "Optional working directory inside the allowed folders. Defaults to the first folder."
+                        }
+                    },
+                    "required": ["command"]
+                }
+            }
+        }));
+    }
+
+    if job.gui {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "gui_list_windows",
+                "description": "List visible top-level windows on the Windows desktop with their id, title, process id and bounds. Call this before focusing or moving a window.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "gui_focus_window",
+                "description": "Restore and bring a window to the foreground by its id from gui_list_windows.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer", "description": "Window id from gui_list_windows" }
+                    },
+                    "required": ["id"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "gui_window",
+                "description": "Minimize, maximize, restore or close a window, or move and resize it. Provide x/y/width/height only for the move action.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer", "description": "Window id from gui_list_windows" },
+                        "action": {
+                            "type": "string",
+                            "enum": ["minimize", "maximize", "restore", "close", "move"],
+                            "description": "Window action"
+                        },
+                        "x": { "type": "integer", "description": "New left edge (move only)" },
+                        "y": { "type": "integer", "description": "New top edge (move only)" },
+                        "width": { "type": "integer", "description": "New width (move only)" },
+                        "height": { "type": "integer", "description": "New height (move only)" }
+                    },
+                    "required": ["id", "action"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "gui_screenshot",
+                "description": "Capture the whole virtual desktop to a PNG file and return its path, origin and size. Use the geometry to translate what you see into mouse coordinates.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "gui_mouse",
+                "description": "Move the mouse or click/scroll at physical screen coordinates. action: move, click, double_click, right_click, middle_click or scroll. For move/click, provide x and y. For scroll, provide amount (positive scrolls up).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["move", "click", "double_click", "right_click", "middle_click", "scroll"]
+                        },
+                        "x": { "type": "integer", "description": "Physical screen x" },
+                        "y": { "type": "integer", "description": "Physical screen y" },
+                        "amount": { "type": "integer", "description": "Scroll amount in wheel steps" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "gui_type",
+                "description": "Type text into the currently focused control using Unicode keyboard input. Focus the target window first.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "Text to type" }
+                    },
+                    "required": ["text"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "gui_key",
+                "description": "Press a key or key combination, for example `enter`, `tab`, `esc`, `ctrl+s`, `alt+tab`, `ctrl+shift+t`.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "keys": { "type": "string", "description": "Key combination separated by +" }
+                    },
+                    "required": ["keys"]
+                }
+            }
+        }));
+    }
+
+    if job.workspace.is_some() {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_list_files",
+                "description": "List files and folders inside the selected project workspace. Skips common build folders. Omit path to list the project root.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative path inside the project" },
+                        "depth": { "type": "integer", "description": "Recursion depth, 1-12 (default 4)" }
+                    }
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_search",
+                "description": "Search the project workspace by file name and optionally by file contents. Returns paths, optional line numbers and previews.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Text to search for" },
+                        "content": { "type": "boolean", "description": "Also search inside file contents (default true)" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_read_file",
+                "description": "Read a text file inside the project workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative or absolute path inside the project" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "host_apply_patch",
+                "description": "Apply a standard unified diff to one or more files in the project workspace. Use `git diff` style headers (`--- a/path`, `+++ b/path`, `@@` hunks). The patch is fuzzy on whitespace and atomic: if any hunk fails, no file is written. Set dry_run to true to preview the diff first.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "patch": { "type": "string", "description": "Unified diff text" },
+                        "dry_run": { "type": "boolean", "description": "Only validate and return the diff preview" }
+                    },
+                    "required": ["patch"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "plan_update",
+                "description": "Replace the current task plan for this chat. Use it to show progress on multi-step work.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "text": { "type": "string" },
+                                    "done": { "type": "boolean" }
+                                },
+                                "required": ["text"]
+                            }
+                        }
+                    },
+                    "required": ["items"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "verify_run",
+                "description": "Run the configured project verification command (tests or lint) in the project root and return its output.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }));
+    }
+
+    if job.memory {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "memory_save",
+                "description": "Save a durable fact to cross-chat memory. Use it only when the user explicitly asks you to remember something. Never store API keys, passwords or other secrets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {
+                            "type": "string",
+                            "description": "The fact to remember"
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional short tags"
+                        },
+                        "pinned": {
+                            "type": "boolean",
+                            "description": "Pin the fact so it is always included"
+                        }
+                    },
+                    "required": ["content"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "memory_search",
+                "description": "Search cross-chat memory by text or tag.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Text or tag to look for"
+                        }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "memory_list",
+                "description": "List saved cross-chat memories with their ids.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "memory_delete",
+                "description": "Delete a cross-chat memory by id. Use it only when the user explicitly asks to forget something.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "Memory id from memory_list or memory_search"
+                        }
+                    },
+                    "required": ["id"]
+                }
+            }
+        }));
+    }
+
+    if job.aimp {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "aimp_now_playing",
+                "description": "Read what AIMP is playing right now: track, artist and whether AIMP is running.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "aimp_control",
+                "description": "Control AIMP playback: play or pause, next track, previous track. Use it only when the user asks to change the music.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["play_pause", "next", "prev"],
+                            "description": "Playback action"
+                        }
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+    }
+
+    for tool in &job.mcp_tools {
+        let description = if tool.description.trim().is_empty() {
+            format!("MCP tool '{}' from '{}'", tool.name, tool.server)
+        } else {
+            tool.description.clone()
+        };
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": tool.exposed_name,
+                "description": description,
+                "parameters": tool.input_schema.clone()
+            }
+        }));
+    }
+
+    Value::Array(definitions)
+}
+
+#[derive(Default)]
+struct ToolCallAccum {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Line diff between the previous and the new file contents. Counters are
+/// exact; the inline lines are capped so the database and UI stay small.
+fn build_diff(old: &str, new: &str) -> DiffStat {
+    let diff = similar::TextDiff::from_lines(old, new);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut lines = Vec::new();
+    for change in diff.iter_all_changes() {
+        let prefix = match change.tag() {
+            similar::ChangeTag::Insert => {
+                added += 1;
+                "+"
+            }
+            similar::ChangeTag::Delete => {
+                removed += 1;
+                "-"
+            }
+            similar::ChangeTag::Equal => " ",
+        };
+        if lines.len() < 200 {
+            let value = change.value().trim_end_matches('\n');
+            lines.push(format!("{prefix}{value}"));
+        }
+    }
+    if lines.len() == 200 {
+        lines.push("…".to_string());
+    }
+    DiffStat {
+        added,
+        removed,
+        lines,
+    }
+}
+
+/// Keep the live step previews small enough for the database and events.
+fn summary(value: &str) -> String {
+    value.chars().take(300).collect()
+}
+
+struct StreamJob {
+    app: AppHandle,
+    client: reqwest::Client,
+    db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    cancellations: Arc<std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pending_tools: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    vertex_tokens: vertex::TokenCache,
+    cancel: Arc<AtomicBool>,
+    started_at: Instant,
+    first_token_at: OnceLock<Instant>,
+    reasoning_started_at: OnceLock<Instant>,
+    reasoning_ms: AtomicI64,
+    steps: Mutex<Vec<MessageStep>>,
+    tool_diffs: Mutex<HashMap<String, DiffStat>>,
+    request_id: String,
+    conversation_id: String,
+    user_message_id: String,
+    base_url: String,
+    api_key: Option<String>,
+    provider_kind: String,
+    provider_id: String,
+    vertex_config: Option<vertex::VertexConfig>,
+    model: String,
+    max_output: Option<i64>,
+    reasoning_effort: Option<String>,
+    temperature: Option<f64>,
+    confirm_mode: String,
+    search_tool: Option<SearchToolConfig>,
+    sandbox: Option<SandboxSettings>,
+    host: Option<host::HostSettings>,
+    read_url: bool,
+    memory: bool,
+    aimp: bool,
+    gui: bool,
+    workspace: Option<String>,
+    mcp_bindings: Vec<McpBinding>,
+    mcp_tools: Vec<McpToolInfo>,
+    messages: Vec<Value>,
+}
+
+impl StreamJob {
+    fn mark_first_token(&self) {
+        let _ = self.first_token_at.set(Instant::now());
+    }
+
+    /// Total request duration and time-to-first-token in milliseconds.
+    fn metrics(&self) -> (i64, Option<i64>) {
+        let duration_ms = self.started_at.elapsed().as_millis() as i64;
+        let ttft_ms = self
+            .first_token_at
+            .get()
+            .map(|instant| instant.duration_since(self.started_at).as_millis() as i64);
+        (duration_ms, ttft_ms)
+    }
+
+    /// Freeze the reasoning timer when the first visible answer token arrives,
+    /// even in tool mode where intermediate text is not streamed to the UI.
+    fn mark_reasoning_done(&self) {
+        if let Some(started) = self.reasoning_started_at.get() {
+            if self.reasoning_ms.load(Ordering::SeqCst) == 0 {
+                self.reasoning_ms.store(
+                    started.elapsed().as_millis() as i64,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+    }
+
+    fn emit_delta(&self, delta: &str) {
+        self.mark_reasoning_done();
+        let _ = self.app.emit(
+            EVT_DELTA,
+            DeltaPayload {
+                request_id: self.request_id.clone(),
+                delta: delta.to_string(),
+            },
+        );
+    }
+
+    fn emit_reasoning(&self, delta: &str) {
+        let _ = self.reasoning_started_at.set(Instant::now());
+        let _ = self.app.emit(
+            EVT_REASONING,
+            ReasoningPayload {
+                request_id: self.request_id.clone(),
+                delta: delta.to_string(),
+            },
+        );
+    }
+
+    /// Reasoning duration for persistence. Falls back to the full elapsed time
+    /// when the model only produced reasoning and no visible answer.
+    fn reasoning_duration(&self) -> Option<i64> {
+        let recorded = self.reasoning_ms.load(Ordering::SeqCst);
+        if recorded > 0 {
+            return Some(recorded);
+        }
+        self.reasoning_started_at
+            .get()
+            .map(|started| started.elapsed().as_millis() as i64)
+    }
+
+    fn take_steps(&self) -> Vec<MessageStep> {
+        self.steps
+            .lock()
+            .map(|steps| steps.clone())
+            .unwrap_or_default()
+    }
+
+    fn emit_error(&self, error: &str) {
+        let _ = self.app.emit(
+            EVT_ERROR,
+            ErrorPayload {
+                request_id: self.request_id.clone(),
+                error: error.to_string(),
+            },
+        );
+    }
+
+    fn emit_tool_result(
+        &self,
+        call_id: &str,
+        name: &str,
+        args: &Value,
+        output: &str,
+        denied: bool,
+        duration_ms: i64,
+    ) {
+        let arguments = args.to_string();
+        let diff = self
+            .tool_diffs
+            .lock()
+            .ok()
+            .and_then(|mut diffs| diffs.remove(call_id));
+        if let Ok(mut steps) = self.steps.lock() {
+            steps.push(MessageStep {
+                kind: "tool".to_string(),
+                name: name.to_string(),
+                args: summary(&arguments),
+                output: summary(output),
+                denied,
+                duration_ms: Some(duration_ms),
+                diff: diff.clone(),
+            });
+        }
+        let _ = self.app.emit(
+            EVT_TOOL_RESULT,
+            ToolResultPayload {
+                request_id: self.request_id.clone(),
+                call_id: call_id.to_string(),
+                name: name.to_string(),
+                arguments: summary(&arguments),
+                output: output.chars().take(4000).collect(),
+                denied,
+                duration_ms,
+                diff,
+            },
+        );
+    }
+
+    fn finish(&self, message: Message, cancelled: bool) {
+        let _ = self.app.emit(
+            EVT_DONE,
+            DonePayload {
+                request_id: self.request_id.clone(),
+                message,
+                cancelled,
+            },
+        );
+    }
+
+    async fn approve_tool(&self, call_id: &str, name: &str, arguments: &str) -> bool {
+        let dangerous = matches!(
+            name,
+            "run_shell"
+                | "write_file"
+                | "delete_file"
+                | "host_write_file"
+                | "host_edit_file"
+                | "host_run"
+                | "host_apply_patch"
+                | "verify_run"
+                | "memory_delete"
+                | "gui_focus_window"
+                | "gui_window"
+                | "gui_screenshot"
+                | "gui_mouse"
+                | "gui_type"
+                | "gui_key"
+        );
+        let needs_ask = match self.confirm_mode.as_str() {
+            "never" => false,
+            "dangerous" => dangerous,
+            _ => true,
+        };
+
+        if !needs_ask {
+            return true;
+        }
+
+        let (tx, rx) = oneshot::channel();
+        match self.pending_tools.lock() {
+            Ok(mut map) => {
+                map.insert(call_id.to_string(), tx);
+            }
+            Err(_) => return false,
+        }
+
+        let _ = self.app.emit(
+            EVT_TOOL_REQUEST,
+            ToolRequestPayload {
+                request_id: self.request_id.clone(),
+                call_id: call_id.to_string(),
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            },
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(300), rx).await;
+        if let Ok(mut map) = self.pending_tools.lock() {
+            map.remove(call_id);
+        }
+        matches!(result, Ok(Ok(true)))
+    }
+
+    fn store_diff(&self, call_id: &str, diff: DiffStat) {
+        if let Ok(mut diffs) = self.tool_diffs.lock() {
+            diffs.insert(call_id.to_string(), diff);
+        }
+    }
+
+    async fn execute_tool(&self, call_id: &str, name: &str, args: &Value) -> String {
+        match name {
+            "web_search" => {
+                let query = args["query"].as_str().unwrap_or("").trim();
+                if query.is_empty() {
+                    return "web_search: empty query".to_string();
+                }
+                match self.search_tool.as_ref() {
+                    Some(cfg) => {
+                        match search::web_search(
+                            &self.client,
+                            &cfg.provider,
+                            &cfg.key,
+                            &cfg.searxng_url,
+                            &cfg.yandex_folder,
+                            query,
+                        )
+                        .await
+                        {
+                            Ok(results) => search::results_to_text(&results),
+                            Err(e) => format!("web_search failed: {e}"),
+                        }
+                    }
+                    None => "web_search: search provider is not configured".to_string(),
+                }
+            }
+            "run_shell" => {
+                let command = args["command"].as_str().unwrap_or("").trim();
+                if command.is_empty() {
+                    return "run_shell: empty command".to_string();
+                }
+                let workdir = args["workdir"].as_str();
+                match self.sandbox.as_ref() {
+                    Some(config) => match sandbox::run_shell(config, command, workdir).await {
+                        Ok(output) => output,
+                        Err(e) => format!("run_shell failed: {e}"),
+                    },
+                    None => "run_shell: the Linux sandbox is not configured".to_string(),
+                }
+            }
+            "read_url" => {
+                let url = args["url"].as_str().unwrap_or("").trim();
+                if url.is_empty() {
+                    return "read_url: empty url".to_string();
+                }
+                if !self.read_url {
+                    return "read_url is disabled for this session".to_string();
+                }
+                match fetch_url_text(&self.client, url).await {
+                    Ok(text) => text,
+                    Err(e) => format!("read_url failed: {e}"),
+                }
+            }
+            "host_list_files" => match self.host.as_ref() {
+                Some(cfg) => {
+                    let path = args["path"].as_str().unwrap_or("");
+                    host::list_files(cfg, path)
+                        .unwrap_or_else(|e| format!("host_list_files failed: {e}"))
+                }
+                None => "host files are not configured".to_string(),
+            },
+            "host_read_file" => match self.host.as_ref() {
+                Some(cfg) => {
+                    let path = args["path"].as_str().unwrap_or("");
+                    host::read_file(cfg, path)
+                        .unwrap_or_else(|e| format!("host_read_file failed: {e}"))
+                }
+                None => "host files are not configured".to_string(),
+            },
+            "host_write_file" => match self.host.as_ref() {
+                Some(cfg) => {
+                    let path = args["path"].as_str().unwrap_or("");
+                    let content = args["content"].as_str().unwrap_or("");
+                    let append = args["append"].as_bool().unwrap_or(false);
+                    match host::write_file(cfg, path, content, append) {
+                        Ok((output, previous)) => {
+                            if let Some(old) = previous {
+                                let new = if append {
+                                    format!("{old}{content}")
+                                } else {
+                                    content.to_string()
+                                };
+                                self.store_diff(call_id, build_diff(&old, &new));
+                            }
+                            output
+                        }
+                        Err(e) => format!("host_write_file failed: {e}"),
+                    }
+                }
+                None => "host files are not configured".to_string(),
+            },
+            "host_edit_file" => match self.host.as_ref() {
+                Some(cfg) => {
+                    let path = args["path"].as_str().unwrap_or("");
+                    let old_string = args["old_string"].as_str().unwrap_or("");
+                    let new_string = args["new_string"].as_str().unwrap_or("");
+                    let replace_all = args["replace_all"].as_bool().unwrap_or(false);
+                    match host::edit_file(cfg, path, old_string, new_string, replace_all) {
+                        Ok((output, old, new)) => {
+                            self.store_diff(call_id, build_diff(&old, &new));
+                            output
+                        }
+                        Err(e) => format!("host_edit_file failed: {e}"),
+                    }
+                }
+                None => "host files are not configured".to_string(),
+            },
+            "host_run" => {
+                let command = args["command"].as_str().unwrap_or("").trim();
+                if command.is_empty() {
+                    return "host_run: empty command".to_string();
+                }
+                let workdir = args["workdir"].as_str();
+                match self.host.as_ref() {
+                    Some(cfg) => match host::run(cfg, command, workdir).await {
+                        Ok(output) => output,
+                        Err(e) => format!("host_run failed: {e}"),
+                    },
+                    None => "host commands are not configured".to_string(),
+                }
+            }
+            "gui_list_windows" => {
+                if !self.gui {
+                    return "Windows GUI control is disabled for this session".to_string();
+                }
+                match gui::list_windows() {
+                    Ok(windows) => {
+                        if windows.is_empty() {
+                            return "No visible windows.".to_string();
+                        }
+                        let mut text = String::new();
+                        for window in windows.iter().take(120) {
+                            text.push_str(&format!(
+                                "#{} \"{}\" pid={} at {},{} {}x{}{}{}\n",
+                                window.id,
+                                window.title,
+                                window.pid,
+                                window.x,
+                                window.y,
+                                window.width,
+                                window.height,
+                                if window.minimized { " [minimized]" } else { "" },
+                                if window.maximized { " [maximized]" } else { "" },
+                            ));
+                        }
+                        text
+                    }
+                    Err(e) => format!("gui_list_windows failed: {e}"),
+                }
+            }
+            "gui_focus_window" => {
+                if !self.gui {
+                    return "Windows GUI control is disabled for this session".to_string();
+                }
+                let id = args["id"].as_i64().unwrap_or(0);
+                if id == 0 {
+                    return "gui_focus_window: missing window id".to_string();
+                }
+                match gui::focus_window(id) {
+                    Ok(()) => format!("Focused window {id}."),
+                    Err(e) => format!("gui_focus_window failed: {e}"),
+                }
+            }
+            "gui_window" => {
+                if !self.gui {
+                    return "Windows GUI control is disabled for this session".to_string();
+                }
+                let id = args["id"].as_i64().unwrap_or(0);
+                let action = args["action"].as_str().unwrap_or("").trim();
+                if id == 0 || action.is_empty() {
+                    return "gui_window: id and action are required".to_string();
+                }
+                let result = if action == "move" {
+                    let x = args["x"].as_i64().unwrap_or(0) as i32;
+                    let y = args["y"].as_i64().unwrap_or(0) as i32;
+                    let width = args["width"].as_i64().unwrap_or(800) as i32;
+                    let height = args["height"].as_i64().unwrap_or(600) as i32;
+                    gui::move_window(id, x, y, width, height)
+                } else {
+                    gui::window_action(id, action)
+                };
+                match result {
+                    Ok(()) => format!("Window {id}: {action}."),
+                    Err(e) => format!("gui_window failed: {e}"),
+                }
+            }
+            "gui_screenshot" => {
+                if !self.gui {
+                    return "Windows GUI control is disabled for this session".to_string();
+                }
+                let dir = match self.app.path().app_data_dir() {
+                    Ok(dir) => dir.join("media").join("gui"),
+                    Err(e) => return format!("gui_screenshot failed: {e}"),
+                };
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|value| value.as_millis())
+                    .unwrap_or(0);
+                let path = dir.join(format!("screen-{stamp}.png"));
+                match gui::screenshot(&path) {
+                    Ok(info) => format!(
+                        "Screenshot saved to {} (virtual screen at {},{} {}x{}).",
+                        info.path, info.x, info.y, info.width, info.height
+                    ),
+                    Err(e) => format!("gui_screenshot failed: {e}"),
+                }
+            }
+            "gui_mouse" => {
+                if !self.gui {
+                    return "Windows GUI control is disabled for this session".to_string();
+                }
+                let action = args["action"].as_str().unwrap_or("").trim();
+                let x = args["x"].as_i64().map(|value| value as i32);
+                let y = args["y"].as_i64().map(|value| value as i32);
+                let result = match action {
+                    "move" => match (x, y) {
+                        (Some(x), Some(y)) => gui::mouse_move(x, y),
+                        _ => Err("gui_mouse: move needs x and y".to_string()),
+                    },
+                    "click" => gui::mouse_click(x, y, "left", 1),
+                    "double_click" => gui::mouse_click(x, y, "left", 2),
+                    "right_click" => gui::mouse_click(x, y, "right", 1),
+                    "middle_click" => gui::mouse_click(x, y, "middle", 1),
+                    "scroll" => {
+                        let amount = args["amount"].as_i64().unwrap_or(3) as i32;
+                        gui::mouse_scroll(amount)
+                    }
+                    other => Err(format!("gui_mouse: unknown action '{other}'")),
+                };
+                match result {
+                    Ok(()) => format!("gui_mouse: {action} done."),
+                    Err(e) => format!("gui_mouse failed: {e}"),
+                }
+            }
+            "gui_type" => {
+                if !self.gui {
+                    return "Windows GUI control is disabled for this session".to_string();
+                }
+                let text = args["text"].as_str().unwrap_or("");
+                if text.is_empty() {
+                    return "gui_type: empty text".to_string();
+                }
+                match gui::type_text(text) {
+                    Ok(()) => format!("Typed {} characters.", text.chars().count()),
+                    Err(e) => format!("gui_type failed: {e}"),
+                }
+            }
+            "gui_key" => {
+                if !self.gui {
+                    return "Windows GUI control is disabled for this session".to_string();
+                }
+                let keys = args["keys"].as_str().unwrap_or("").trim();
+                if keys.is_empty() {
+                    return "gui_key: empty key".to_string();
+                }
+                match gui::key_press(keys) {
+                    Ok(()) => format!("Pressed {keys}."),
+                    Err(e) => format!("gui_key failed: {e}"),
+                }
+            }
+            "workspace_list_files" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let path = args["path"].as_str();
+                let depth = args["depth"].as_u64().unwrap_or(4) as u32;
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("workspace_list_files failed: {e}"),
+                };
+                match workspace::list(&conn, Some(&self.conversation_id), path, depth) {
+                    Ok(entries) => {
+                        if entries.is_empty() {
+                            return "The project folder is empty.".to_string();
+                        }
+                        let mut text = String::new();
+                        for entry in entries.iter().take(300) {
+                            if entry.is_dir {
+                                text.push_str(&format!("[D] {}/\n", entry.relative));
+                            } else {
+                                text.push_str(&format!("    {} ({} bytes)\n", entry.relative, entry.size));
+                            }
+                        }
+                        text
+                    }
+                    Err(e) => format!("workspace_list_files failed: {e}"),
+                }
+            }
+            "workspace_search" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let query = args["query"].as_str().unwrap_or("").trim();
+                if query.is_empty() {
+                    return "workspace_search: empty query".to_string();
+                }
+                let content = args["content"].as_bool().unwrap_or(true);
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("workspace_search failed: {e}"),
+                };
+                match workspace::search(&conn, Some(&self.conversation_id), query, content, 80) {
+                    Ok(hits) => {
+                        if hits.is_empty() {
+                            return "No matches in the project.".to_string();
+                        }
+                        let mut text = String::new();
+                        for hit in hits {
+                            match hit.line {
+                                Some(line) => text.push_str(&format!(
+                                    "{}:{} — {}\n",
+                                    hit.relative, line, hit.preview
+                                )),
+                                None => text.push_str(&format!("{} (file name)\n", hit.relative)),
+                            }
+                        }
+                        text
+                    }
+                    Err(e) => format!("workspace_search failed: {e}"),
+                }
+            }
+            "workspace_read_file" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let path = args["path"].as_str().unwrap_or("");
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("workspace_read_file failed: {e}"),
+                };
+                match workspace::read(&conn, Some(&self.conversation_id), path) {
+                    Ok(text) => text,
+                    Err(e) => format!("workspace_read_file failed: {e}"),
+                }
+            }
+            "host_apply_patch" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let patch_text = args["patch"].as_str().unwrap_or("");
+                if patch_text.trim().is_empty() {
+                    return "host_apply_patch: empty patch".to_string();
+                }
+                let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("host_apply_patch failed: {e}"),
+                };
+                let checkpoint_base = self.app.path().app_data_dir().ok();
+                match patch::apply(
+                    &conn,
+                    &self.conversation_id,
+                    patch_text,
+                    dry_run,
+                    checkpoint_base.as_deref(),
+                ) {
+                    Ok(result) => {
+                        let mode = if result.dry_run {
+                            "Dry run: no files were written."
+                        } else {
+                            "Patch applied atomically."
+                        };
+                        format!(
+                            "{} {} file(s), {} hunk(s).\n\n{}",
+                            mode, result.files, result.hunks, result.diff
+                        )
+                    }
+                    Err(e) => format!("host_apply_patch failed: {e}"),
+                }
+            }
+            "plan_update" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let items: Vec<plan::PlanItem> = args["items"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|item| {
+                                let text = item["text"].as_str()?.trim();
+                                if text.is_empty() {
+                                    return None;
+                                }
+                                Some(plan::PlanItem {
+                                    text: text.to_string(),
+                                    done: item["done"].as_bool().unwrap_or(false),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("plan_update failed: {e}"),
+                };
+                match plan::save(&conn, &self.conversation_id, &items) {
+                    Ok(()) => format!("Plan updated: {} item(s).", items.len()),
+                    Err(e) => format!("plan_update failed: {e}"),
+                }
+            }
+            "verify_run" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let command_text = {
+                    let conn = match self.db.lock() {
+                        Ok(conn) => conn,
+                        Err(e) => return format!("verify_run failed: {e}"),
+                    };
+                    crate::db::get_setting(&conn, &format!("verify.command.{}", self.conversation_id))
+                        .or_else(|| crate::db::get_setting(&conn, "verify.command"))
+                        .unwrap_or_default()
+                };
+                if command_text.trim().is_empty() {
+                    return "verify_run: no verification command is configured".to_string();
+                }
+                let root = {
+                    let conn = match self.db.lock() {
+                        Ok(conn) => conn,
+                        Err(e) => return format!("verify_run failed: {e}"),
+                    };
+                    match workspace::engine_root(&conn, &self.conversation_id) {
+                        Ok(root) => root,
+                        Err(e) => return format!("verify_run failed: {e}"),
+                    }
+                };
+                match verify::run_command(&root, &command_text).await {
+                    Ok(result) => {
+                        let mut text = format!(
+                            "Verification exited with {} in {} ms.\n",
+                            result.code, result.duration_ms
+                        );
+                        if !result.stdout.trim().is_empty() {
+                            text.push_str("\nSTDOUT:\n");
+                            text.push_str(&result.stdout);
+                        }
+                        if !result.stderr.trim().is_empty() {
+                            text.push_str("\nSTDERR:\n");
+                            text.push_str(&result.stderr);
+                        }
+                        text
+                    }
+                    Err(e) => format!("verify_run failed: {e}"),
+                }
+            }
+            "aimp_now_playing" => {
+                if !self.aimp {
+                    return "AIMP integration is disabled".to_string();
+                }
+                let status = aimp::status();
+                if !status.available {
+                    return "AIMP is not running".to_string();
+                }
+                if status.title.trim().is_empty() {
+                    return "AIMP is running but no track is loaded".to_string();
+                }
+                let artist = if status.artist.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("{} — ", status.artist.trim())
+                };
+                format!("AIMP track: {}{}", artist, status.title.trim())
+            }
+            "aimp_control" => {
+                if !self.aimp {
+                    return "AIMP integration is disabled".to_string();
+                }
+                let action = args["action"].as_str().unwrap_or("").trim();
+                if action.is_empty() {
+                    return "aimp_control: empty action".to_string();
+                }
+                match aimp::control(action) {
+                    Ok(status) => {
+                        if status.title.trim().is_empty() {
+                            format!("AIMP: {action} sent")
+                        } else {
+                            format!(
+                                "AIMP: {action} sent. Now: {}{}",
+                                if status.artist.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("{} — ", status.artist.trim())
+                                },
+                                status.title.trim()
+                            )
+                        }
+                    }
+                    Err(e) => format!("aimp_control failed: {e}"),
+                }
+            }
+            "memory_save" => {
+                if !self.memory {
+                    return "cross-chat memory is disabled for this chat".to_string();
+                }
+                let content = args["content"].as_str().unwrap_or("").trim();
+                let tags: Vec<String> = args["tags"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let pinned = args["pinned"].as_bool().unwrap_or(false);
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("memory_save failed: {e}"),
+                };
+                match memory::add(
+                    &conn,
+                    &memory::MemoryInput {
+                        content: content.to_string(),
+                        tags,
+                        pinned,
+                    },
+                    Some(&self.conversation_id),
+                ) {
+                    Ok(saved) => format!("Saved memory {}.", saved.id),
+                    Err(e) => format!("memory_save failed: {e}"),
+                }
+            }
+            "memory_search" => {
+                if !self.memory {
+                    return "cross-chat memory is disabled for this chat".to_string();
+                }
+                let query = args["query"].as_str().unwrap_or("");
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("memory_search failed: {e}"),
+                };
+                match memory::search(&conn, query, 20) {
+                    Ok(found) => memory::results_to_text(&found),
+                    Err(e) => format!("memory_search failed: {e}"),
+                }
+            }
+            "memory_list" => {
+                if !self.memory {
+                    return "cross-chat memory is disabled for this chat".to_string();
+                }
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("memory_list failed: {e}"),
+                };
+                match memory::list(&conn) {
+                    Ok(found) => {
+                        let limited: Vec<memory::Memory> =
+                            found.into_iter().take(60).collect();
+                        memory::results_to_text(&limited)
+                    }
+                    Err(e) => format!("memory_list failed: {e}"),
+                }
+            }
+            "memory_delete" => {
+                if !self.memory {
+                    return "cross-chat memory is disabled for this chat".to_string();
+                }
+                let id = args["id"].as_str().unwrap_or("").trim();
+                if id.is_empty() {
+                    return "memory_delete: empty id".to_string();
+                }
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("memory_delete failed: {e}"),
+                };
+                match memory::delete(&conn, id) {
+                    Ok(true) => "Memory deleted.".to_string(),
+                    Ok(false) => "memory_delete: memory not found".to_string(),
+                    Err(e) => format!("memory_delete failed: {e}"),
+                }
+            }
+            other => {
+                let binding = self
+                    .mcp_bindings
+                    .iter()
+                    .find(|binding| binding.exposed_name == other);
+                match binding {
+                    Some(binding) => {
+                        let mut client = binding.client.lock().await;
+                        match client.call_tool(&binding.tool_name, args).await {
+                            Ok(output) => output,
+                            Err(e) => format!("MCP tool '{}' failed: {e}", binding.label),
+                        }
+                    }
+                    None => format!("Unknown tool: {name}"),
+                }
+            }
+        }
+    }
+}
+
+fn split_data_uri(data: &str) -> Option<(String, String)> {
+    let rest = data.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("image/png").to_string();
+    if payload.is_empty() {
+        None
+    } else {
+        Some((mime, payload.to_string()))
+    }
+}
+
+fn push_role_message(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        if last["role"].as_str() == Some(role) {
+            if let Some(array) = last["content"].as_array_mut() {
+                array.extend(blocks);
+                return;
+            }
+        }
+    }
+    out.push(json!({ "role": role, "content": blocks }));
+}
+
+fn anthropic_user_blocks(message: &Value) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    match &message["content"] {
+        Value::String(text) => {
+            if !text.is_empty() {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+        }
+        Value::Array(parts) => {
+            for part in parts {
+                match part["type"].as_str() {
+                    Some("text") => {
+                        if let Some(text) = part["text"].as_str() {
+                            if !text.is_empty() {
+                                blocks.push(json!({ "type": "text", "text": text }));
+                            }
+                        }
+                    }
+                    Some("image_url") => {
+                        let url = part["image_url"]["url"].as_str().unwrap_or("");
+                        if let Some((mime, data)) = split_data_uri(url) {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": { "type": "base64", "media_type": mime, "data": data }
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    blocks
+}
+
+fn anthropic_messages(messages: &[Value]) -> (String, Vec<Value>) {
+    let mut system = Vec::new();
+    let mut out = Vec::new();
+
+    for message in messages {
+        match message["role"].as_str().unwrap_or("") {
+            "system" => {
+                if let Some(text) = message["content"].as_str() {
+                    if !text.trim().is_empty() {
+                        system.push(text.to_string());
+                    }
+                }
+            }
+            "user" => {
+                let blocks = anthropic_user_blocks(message);
+                push_role_message(&mut out, "user", blocks);
+            }
+            "assistant" => {
+                let mut blocks = Vec::new();
+                if let Some(text) = message["content"].as_str() {
+                    if !text.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                }
+                if let Some(calls) = message["tool_calls"].as_array() {
+                    for call in calls {
+                        let input = serde_json::from_str::<Value>(
+                            call["function"]["arguments"].as_str().unwrap_or("{}"),
+                        )
+                        .unwrap_or_else(|_| json!({}));
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call["id"].as_str().unwrap_or(""),
+                            "name": call["function"]["name"].as_str().unwrap_or(""),
+                            "input": input
+                        }));
+                    }
+                }
+                push_role_message(&mut out, "assistant", blocks);
+            }
+            "tool" => {
+                let content = message["content"].as_str().unwrap_or("");
+                let id = message["tool_call_id"].as_str().unwrap_or("");
+                push_role_message(
+                    &mut out,
+                    "user",
+                    vec![json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": content
+                    })],
+                );
+            }
+            _ => {}
+        }
+    }
+
+    (system.join("\n\n").trim().to_string(), out)
+}
+
+fn anthropic_tool_definitions(definitions: &Value) -> Vec<Value> {
+    definitions
+        .as_array()
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|definition| {
+                    let function = definition.get("function")?;
+                    Some(json!({
+                        "name": function["name"],
+                        "description": function["description"],
+                        "input_schema": function["parameters"]
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn anthropic_thinking_budget(effort: &str) -> i64 {
+    match effort {
+        "minimal" => 1024,
+        "low" => 2048,
+        "medium" => 4096,
+        "high" => 8192,
+        _ => 0,
+    }
+}
+
+fn gemini_model_name(model: &str) -> String {
+    model.trim().trim_start_matches("models/").to_string()
+}
+
+fn clean_gemini_schema(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                if matches!(
+                    key.as_str(),
+                    "$schema"
+                        | "$id"
+                        | "additionalProperties"
+                        | "title"
+                        | "default"
+                        | "examples"
+                        | "strict"
+                ) {
+                    continue;
+                }
+                out.insert(key.clone(), clean_gemini_schema(item));
+            }
+            Value::Object(out)
+        }
+        Value::Array(array) => {
+            Value::Array(array.iter().map(clean_gemini_schema).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn gemini_tool_definitions(definitions: &Value) -> Vec<Value> {
+    definitions
+        .as_array()
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|definition| {
+                    let function = definition.get("function")?;
+                    Some(json!({
+                        "name": function["name"],
+                        "description": function["description"],
+                        "parameters": clean_gemini_schema(&function["parameters"])
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn gemini_parts_from_content(content: &Value) -> Vec<Value> {
+    let mut parts = Vec::new();
+    match content {
+        Value::String(text) => {
+            if !text.is_empty() {
+                parts.push(json!({ "text": text }));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                match item["type"].as_str() {
+                    Some("text") => {
+                        if let Some(text) = item["text"].as_str() {
+                            if !text.is_empty() {
+                                parts.push(json!({ "text": text }));
+                            }
+                        }
+                    }
+                    Some("image_url") => {
+                        let url = item["image_url"]["url"].as_str().unwrap_or("");
+                        if let Some((mime, data)) = split_data_uri(url) {
+                            parts.push(json!({
+                                "inlineData": { "mimeType": mime, "data": data }
+                            }));
+                        }
+                    }
+                    Some("input_audio") => {
+                        let data = item["input_audio"]["data"].as_str().unwrap_or("");
+                        let format = item["input_audio"]["format"].as_str().unwrap_or("mp3");
+                        if !data.is_empty() {
+                            let mime = if format == "wav" {
+                                "audio/wav"
+                            } else {
+                                "audio/mpeg"
+                            };
+                            parts.push(json!({
+                                "inlineData": { "mimeType": mime, "data": data }
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    parts
+}
+
+fn gemini_contents(messages: &[Value]) -> (String, Vec<Value>) {
+    let mut system = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+
+    for message in messages {
+        match message["role"].as_str().unwrap_or("") {
+            "system" => {
+                if let Some(text) = message["content"].as_str() {
+                    if !text.trim().is_empty() {
+                        system.push(text.to_string());
+                    }
+                }
+            }
+            "user" => {
+                let parts = gemini_parts_from_content(&message["content"]);
+                if !parts.is_empty() {
+                    if let Some(last) = out.last_mut() {
+                        if last["role"] == "user" {
+                            if let Some(existing) = last["parts"].as_array_mut() {
+                                existing.extend(parts);
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(json!({ "role": "user", "parts": parts }));
+                }
+            }
+            "assistant" => {
+                let mut parts = gemini_parts_from_content(&message["content"]);
+                if let Some(calls) = message["tool_calls"].as_array() {
+                    for call in calls {
+                        let args = serde_json::from_str::<Value>(
+                            call["function"]["arguments"].as_str().unwrap_or("{}"),
+                        )
+                        .unwrap_or_else(|_| json!({}));
+                        parts.push(json!({
+                            "functionCall": {
+                                "name": call["function"]["name"],
+                                "args": args
+                            }
+                        }));
+                    }
+                }
+                if !parts.is_empty() {
+                    out.push(json!({ "role": "model", "parts": parts }));
+                }
+            }
+            "tool" => {
+                let name = tool_name_for_call(messages, message["tool_call_id"].as_str().unwrap_or(""));
+                let content = message["content"].as_str().unwrap_or("");
+                let part = json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": { "result": content }
+                    }
+                });
+                if let Some(last) = out.last_mut() {
+                    if last["role"] == "user" {
+                        if let Some(existing) = last["parts"].as_array_mut() {
+                            existing.push(part);
+                            continue;
+                        }
+                    }
+                }
+                out.push(json!({ "role": "user", "parts": [part] }));
+            }
+            _ => {}
+        }
+    }
+
+    (system.join("\n\n").trim().to_string(), out)
+}
+
+fn tool_name_for_call(messages: &[Value], call_id: &str) -> String {
+    for message in messages {
+        if let Some(calls) = message["tool_calls"].as_array() {
+            for call in calls {
+                if call["id"].as_str() == Some(call_id) {
+                    return call["function"]["name"]
+                        .as_str()
+                        .unwrap_or("tool")
+                        .to_string();
+                }
+            }
+        }
+    }
+    "tool".to_string()
+}
+
+fn gemini_thinking_budget(effort: &str) -> i64 {
+    match effort {
+        "minimal" => 512,
+        "low" => 1024,
+        "medium" => 4096,
+        "high" => 8192,
+        _ => 0,
+    }
+}
+
+fn finish_native(
+    job: &StreamJob,
+    content: String,
+    thinking: String,
+    usage_input: i64,
+    usage_output: i64,
+    cancelled: bool,
+    emit_final: bool,
+) -> Result<(), String> {
+    if emit_final && !content.is_empty() {
+        job.emit_delta(&content);
+    }
+    if content.is_empty() && thinking.is_empty() && !cancelled {
+        return Err("empty response from provider".to_string());
+    }
+
+    let (duration_ms, ttft_ms) = job.metrics();
+    let message = {
+        let conn = job.db.lock().map_err(|e| e.to_string())?;
+        let thinking_opt = if thinking.is_empty() {
+            None
+        } else {
+            Some(thinking.as_str())
+        };
+        let msg = db::insert_message_full(
+            &conn,
+            &job.conversation_id,
+            Some(&job.user_message_id),
+            "assistant",
+            &content,
+            thinking_opt,
+            &[],
+            (usage_input > 0).then_some(usage_input),
+            (usage_output > 0).then_some(usage_output),
+            Some(duration_ms),
+            ttft_ms,
+            Some(&job.model),
+            Some(&job.provider_id),
+            &job.take_steps(),
+            job.reasoning_duration(),
+        )
+        .map_err(|e| e.to_string())?;
+        db::set_active_leaf(&conn, &job.conversation_id, &msg.id)
+            .map_err(|e| e.to_string())?;
+        db::touch_conversation(&conn, &job.conversation_id).map_err(|e| e.to_string())?;
+        msg
+    };
+
+    job.finish(message, cancelled);
+    Ok(())
+}
+
+async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
+    let (system, mut conversation) = anthropic_messages(&job.messages);
+    let definitions = tool_definitions(job);
+    let tools = anthropic_tool_definitions(&definitions);
+    let tools_enabled = !tools.is_empty();
+
+    let url = format!("{}/messages", job.base_url.trim().trim_end_matches('/'));
+    let mut final_content = String::new();
+    let mut final_thinking = String::new();
+    let mut cancelled = false;
+    let mut usage_input = 0i64;
+    let mut usage_output = 0i64;
+
+    for round in 0..12 {
+        let mut max_tokens = job.max_output.unwrap_or(4096).max(512);
+        let mut body = json!({
+            "model": job.model,
+            "stream": true,
+            "max_tokens": max_tokens,
+            "messages": conversation,
+        });
+        if !system.is_empty() {
+            body["system"] = json!(system);
+        }
+        if let Some(temperature) = job.temperature {
+            // Anthropic rejects values above 1.0.
+            body["temperature"] = json!(temperature.min(1.0));
+        }
+        if let Some(effort) = job.reasoning_effort.as_ref() {
+            let budget = anthropic_thinking_budget(effort);
+            if budget > 0 {
+                max_tokens = max_tokens.max(budget + 1024);
+                body["max_tokens"] = json!(max_tokens);
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+            }
+        }
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools.clone());
+        }
+
+        let mut request = job
+            .client
+            .post(&url)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if let Some(key) = job.api_key.as_ref() {
+            request = request.header("x-api-key", key);
+        }
+
+        let response = request.send().await.map_err(|e| e.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                text.chars().take(800).collect::<String>()
+            ));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        let mut current_tool: Option<(String, String, String)> = None;
+        let mut finished = false;
+        let mut round_cancelled = false;
+
+        while let Some(chunk) = stream.next().await {
+            if job.cancel.load(Ordering::SeqCst) {
+                round_cancelled = true;
+                break;
+            }
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+
+            while let Some(index) = buffer.find("\n\n") {
+                let event: String = buffer[..index].to_string();
+                buffer.drain(..index + 2);
+
+                for line in event.lines() {
+                    let line = line.trim();
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<Value>(data) else {
+                        continue;
+                    };
+                    match value["type"].as_str() {
+                        Some("message_start") => {
+                            if let Some(tokens) =
+                                value["message"]["usage"]["input_tokens"].as_i64()
+                            {
+                                usage_input = usage_input.max(tokens);
+                            }
+                        }
+                        Some("content_block_start") => {
+                            let block = &value["content_block"];
+                            if block["type"].as_str() == Some("tool_use") {
+                                current_tool = Some((
+                                    block["id"].as_str().unwrap_or("").to_string(),
+                                    block["name"].as_str().unwrap_or("").to_string(),
+                                    String::new(),
+                                ));
+                            }
+                        }
+                        Some("content_block_delta") => {
+                            let delta = &value["delta"];
+                            match delta["type"].as_str() {
+                                Some("text_delta") => {
+                                    if let Some(text) = delta["text"].as_str() {
+                                        content.push_str(text);
+                                        job.mark_first_token();
+                                        job.mark_reasoning_done();
+                                        if !tools_enabled {
+                                            job.emit_delta(text);
+                                        }
+                                    }
+                                }
+                                Some("thinking_delta") => {
+                                    if let Some(text) = delta["thinking"].as_str() {
+                                        thinking.push_str(text);
+                                        job.mark_first_token();
+                                        job.emit_reasoning(text);
+                                    }
+                                }
+                                Some("input_json_delta") => {
+                                    if let Some(text) = delta["partial_json"].as_str() {
+                                        if let Some(tool) = current_tool.as_mut() {
+                                            tool.2.push_str(text);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some("content_block_stop") => {
+                            if let Some(tool) = current_tool.take() {
+                                calls.push(tool);
+                            }
+                        }
+                        Some("message_delta") => {
+                            if let Some(tokens) = value["usage"]["output_tokens"].as_i64() {
+                                usage_output = usage_output.max(tokens);
+                            }
+                        }
+                        Some("message_stop") => {
+                            finished = true;
+                            break;
+                        }
+                        Some("error") => {
+                            let message = value["error"]["message"]
+                                .as_str()
+                                .unwrap_or("Anthropic stream error");
+                            return Err(message.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                if finished {
+                    break;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+
+        if round_cancelled {
+            final_content = content;
+            final_thinking = thinking;
+            cancelled = true;
+            break;
+        }
+
+        if calls.is_empty() {
+            final_content = content;
+            final_thinking = thinking;
+            break;
+        }
+
+        let mut assistant_blocks = Vec::new();
+        if !content.is_empty() {
+            assistant_blocks.push(json!({ "type": "text", "text": content }));
+        }
+        for (id, name, args) in &calls {
+            let input = serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!({}));
+            assistant_blocks.push(json!({
+                "type": "tool_use",
+                "id": id,
+                "name": name,
+                "input": input
+            }));
+        }
+        conversation.push(json!({ "role": "assistant", "content": assistant_blocks }));
+
+        let mut result_blocks = Vec::new();
+        for (id, name, args) in &calls {
+            let arguments = serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!({}));
+            let started = Instant::now();
+            let allowed = job.approve_tool(id, name, args).await;
+            let output = if allowed {
+                job.execute_tool(id, name, &arguments).await
+            } else {
+                "Tool call denied by user.".to_string()
+            };
+            job.emit_tool_result(
+                id,
+                name,
+                &arguments,
+                &output,
+                !allowed,
+                started.elapsed().as_millis() as i64,
+            );
+            result_blocks.push(json!({
+                "type": "tool_result",
+                "tool_use_id": id,
+                "content": output
+            }));
+        }
+        conversation.push(json!({ "role": "user", "content": result_blocks }));
+
+        if round == 11 {
+            final_content = content;
+            final_thinking = thinking;
+        }
+    }
+
+    finish_native(
+        job,
+        final_content,
+        final_thinking,
+        usage_input,
+        usage_output,
+        cancelled,
+        tools_enabled,
+    )
+}
+
+async fn run_gemini(job: &StreamJob) -> Result<(), String> {
+    let (system, mut conversation) = gemini_contents(&job.messages);
+    let definitions = tool_definitions(job);
+    let tools = gemini_tool_definitions(&definitions);
+    let tools_enabled = !tools.is_empty();
+    let model = gemini_model_name(&job.model);
+
+    let url = match job.vertex_config.as_ref() {
+        Some(config) => vertex::stream_url(config, &job.model),
+        None => {
+            let base = job.base_url.trim().trim_end_matches('/');
+            format!("{base}/models/{model}:streamGenerateContent?alt=sse")
+        }
+    };
+
+    let mut final_content = String::new();
+    let mut final_thinking = String::new();
+    let mut cancelled = false;
+    let mut usage_input = 0i64;
+    let mut usage_output = 0i64;
+
+    for round in 0..12 {
+        let mut body = json!({ "contents": conversation });
+        if !system.is_empty() {
+            body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+        }
+        if !tools.is_empty() {
+            body["tools"] = json!([{ "functionDeclarations": tools }]);
+        }
+
+        let mut generation = json!({});
+        if let Some(max) = job.max_output {
+            generation["maxOutputTokens"] = json!(max);
+        }
+        if let Some(temperature) = job.temperature {
+            generation["temperature"] = json!(temperature);
+        }
+        if let Some(effort) = job.reasoning_effort.as_ref() {
+            let budget = gemini_thinking_budget(effort);
+            if budget > 0 {
+                generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
+            }
+        }
+        if generation.as_object().is_some_and(|map| !map.is_empty()) {
+            body["generationConfig"] = generation;
+        }
+
+        let mut attempt = 0;
+        let response = loop {
+            let mut request = job.client.post(&url).json(&body);
+            if let Some(config) = job.vertex_config.as_ref() {
+                let token = vertex::access_token(
+                    &job.client,
+                    &job.vertex_tokens,
+                    &job.provider_id,
+                    config,
+                    attempt > 0,
+                )
+                .await?;
+                request = request.bearer_auth(token);
+            } else if let Some(key) = job.api_key.as_ref() {
+                request = request.header("x-goog-api-key", key);
+            }
+
+            let response = request.send().await.map_err(|e| e.to_string())?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED
+                && job.vertex_config.is_some()
+                && attempt == 0
+            {
+                // The access token may have been revoked or expired early;
+                // refresh it once and retry the request.
+                attempt = 1;
+                continue;
+            }
+            break response;
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                text.chars().take(800).collect::<String>()
+            ));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut calls: Vec<(String, String, Value)> = Vec::new();
+        let mut finished = false;
+        let mut round_cancelled = false;
+
+        while let Some(chunk) = stream.next().await {
+            if job.cancel.load(Ordering::SeqCst) {
+                round_cancelled = true;
+                break;
+            }
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+
+            while let Some(index) = buffer.find("\n\n") {
+                let event: String = buffer[..index].to_string();
+                buffer.drain(..index + 2);
+
+                for line in event.lines() {
+                    let line = line.trim();
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<Value>(data) else {
+                        continue;
+                    };
+
+                    if let Some(usage) = value.get("usageMetadata") {
+                        if let Some(tokens) = usage["promptTokenCount"].as_i64() {
+                            usage_input = usage_input.max(tokens);
+                        }
+                        if let Some(tokens) = usage["candidatesTokenCount"].as_i64() {
+                            usage_output = usage_output.max(tokens);
+                        }
+                    }
+
+                    let Some(candidate) = value["candidates"].as_array().and_then(|c| c.first())
+                    else {
+                        continue;
+                    };
+                    if let Some(parts) = candidate["content"]["parts"].as_array() {
+                        for part in parts {
+                            if let Some(text) = part["text"].as_str() {
+                                job.mark_first_token();
+                                if part["thought"].as_bool().unwrap_or(false) {
+                                    thinking.push_str(text);
+                                    job.emit_reasoning(text);
+                                } else {
+                                    content.push_str(text);
+                                    job.mark_reasoning_done();
+                                    if !tools_enabled {
+                                        job.emit_delta(text);
+                                    }
+                                }
+                            }
+                            if let Some(call) = part.get("functionCall") {
+                                let name = call["name"].as_str().unwrap_or("").to_string();
+                                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                                calls.push((uuid::Uuid::new_v4().to_string(), name, args));
+                            }
+                        }
+                    }
+                    if candidate["finishReason"].as_str().is_some() {
+                        finished = true;
+                    }
+                }
+                if finished {
+                    break;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+
+        if round_cancelled {
+            final_content = content;
+            final_thinking = thinking;
+            cancelled = true;
+            break;
+        }
+
+        if calls.is_empty() {
+            final_content = content;
+            final_thinking = thinking;
+            break;
+        }
+
+        let mut model_parts = Vec::new();
+        if !content.is_empty() {
+            model_parts.push(json!({ "text": content }));
+        }
+        for (_, name, args) in &calls {
+            model_parts.push(json!({ "functionCall": { "name": name, "args": args } }));
+        }
+        conversation.push(json!({ "role": "model", "parts": model_parts }));
+
+        let mut response_parts = Vec::new();
+        for (id, name, args) in &calls {
+            let started = Instant::now();
+            let allowed = job.approve_tool(id, name, &args.to_string()).await;
+            let output = if allowed {
+                job.execute_tool(id, name, args).await
+            } else {
+                "Tool call denied by user.".to_string()
+            };
+            job.emit_tool_result(
+                id,
+                name,
+                args,
+                &output,
+                !allowed,
+                started.elapsed().as_millis() as i64,
+            );
+            response_parts.push(json!({
+                "functionResponse": {
+                    "name": name,
+                    "response": { "result": output }
+                }
+            }));
+        }
+        conversation.push(json!({ "role": "user", "parts": response_parts }));
+
+        if round == 11 {
+            final_content = content;
+            final_thinking = thinking;
+        }
+    }
+
+    finish_native(
+        job,
+        final_content,
+        final_thinking,
+        usage_input,
+        usage_output,
+        cancelled,
+        tools_enabled,
+    )
+}
+
+async fn run(job: StreamJob) {
+    let result = match job.provider_kind.as_str() {
+        "anthropic" => run_anthropic(&job).await,
+        "gemini" | "vertex" => run_gemini(&job).await,
+        _ => run_agent(&job).await,
+    };
+    for binding in &job.mcp_bindings {
+        let mut client = binding.client.lock().await;
+        client.shutdown().await;
+    }
+    if let Err(err) = result {
+        job.emit_error(&err);
+    }
+    if let Ok(mut map) = job.cancellations.lock() {
+        map.remove(&job.request_id);
+    }
+    if let Ok(mut map) = job.pending_tools.lock() {
+        map.retain(|_, tx| !tx.is_closed());
+    }
+}
+
+async fn run_agent(job: &StreamJob) -> Result<(), String> {
+    let url = format!(
+        "{}/chat/completions",
+        job.base_url.trim().trim_end_matches('/')
+    );
+
+    let tools_enabled = job.search_tool.is_some()
+        || job.sandbox.is_some()
+        || job.host.is_some()
+        || job.memory
+        || job.gui
+        || job.workspace.is_some()
+        || job.read_url
+        || !job.mcp_tools.is_empty();
+    let mut messages = job.messages.clone();
+    let mut final_content = String::new();
+    let mut final_thinking = String::new();
+    let mut cancelled = false;
+    let mut usage_input = 0i64;
+    let mut usage_output = 0i64;
+
+    for round in 0..12 {
+        let mut body = json!({
+            "model": job.model,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "messages": messages,
+        });
+        if let Some(effort) = job.reasoning_effort.as_ref() {
+            body["reasoning_effort"] = json!(effort);
+        }
+        if let Some(temperature) = job.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if tools_enabled {
+            body["tools"] = tool_definitions(job);
+            body["tool_choice"] = json!("auto");
+        }
+
+        let mut request = job.client.post(&url).json(&body);
+        if let Some(key) = job.api_key.as_ref() {
+            request = request.bearer_auth(key);
+        }
+
+        let response = request.send().await.map_err(|e| e.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let body = body.chars().take(800).collect::<String>();
+            return Err(format!("HTTP {}: {}", status.as_u16(), body));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
+        let mut finished = false;
+        let mut round_cancelled = false;
+
+        while let Some(chunk) = stream.next().await {
+            if job.cancel.load(Ordering::SeqCst) {
+                round_cancelled = true;
+                break;
+            }
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&chunk).replace("\r\n", "\n");
+            buffer.push_str(&text);
+
+            while let Some(idx) = buffer.find("\n\n") {
+                let event: String = buffer[..idx].to_string();
+                buffer.drain(..idx + 2);
+
+                for line in event.lines() {
+                    let line = line.trim();
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if data == "[DONE]" {
+                        finished = true;
+                        break;
+                    }
+                    if let Ok(value) = serde_json::from_str::<Value>(data) {
+                        if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+                            if let Some(prompt) = usage["prompt_tokens"].as_i64() {
+                                usage_input = usage_input.max(prompt);
+                            }
+                            if let Some(completion) = usage["completion_tokens"].as_i64() {
+                                usage_output += completion;
+                            }
+                        }
+                        let delta = &value["choices"][0]["delta"];
+
+                        if let Some(part) = delta["content"].as_str() {
+                            if !part.is_empty() {
+                                content.push_str(part);
+                                job.mark_first_token();
+                                job.mark_reasoning_done();
+                                if !tools_enabled {
+                                    job.emit_delta(part);
+                                }
+                            }
+                        }
+                        let reasoning = delta["reasoning_content"]
+                            .as_str()
+                            .or_else(|| delta["reasoning"].as_str());
+                        if let Some(part) = reasoning {
+                            if !part.is_empty() {
+                                thinking.push_str(part);
+                                job.mark_first_token();
+                                job.emit_reasoning(part);
+                            }
+                        }
+
+                        if let Some(tc_array) = delta["tool_calls"].as_array() {
+                            for tc in tc_array {
+                                let index = tc["index"].as_u64().unwrap_or(0) as usize;
+                                let entry = calls.entry(index).or_default();
+                                if let Some(id) = tc["id"].as_str() {
+                                    if !id.is_empty() {
+                                        entry.id = id.to_string();
+                                    }
+                                }
+                                if let Some(name) = tc["function"]["name"].as_str() {
+                                    if !name.is_empty() {
+                                        entry.name = name.to_string();
+                                    }
+                                }
+                                if let Some(args) = tc["function"]["arguments"].as_str() {
+                                    entry.arguments.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+                if finished {
+                    break;
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+
+        if round_cancelled {
+            final_content = content;
+            final_thinking = thinking;
+            cancelled = true;
+            break;
+        }
+
+        if calls.is_empty() {
+            final_content = content;
+            final_thinking = thinking;
+            break;
+        }
+
+        let resolved: Vec<(String, &ToolCallAccum)> = calls
+            .values()
+            .map(|tc| {
+                let id = if tc.id.is_empty() {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    tc.id.clone()
+                };
+                (id, tc)
+            })
+            .collect();
+
+        let assistant_calls: Vec<Value> = resolved
+            .iter()
+            .map(|(id, tc)| {
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": tc.name, "arguments": tc.arguments }
+                })
+            })
+            .collect();
+
+        let assistant_content = if content.is_empty() {
+            Value::Null
+        } else {
+            Value::String(content.clone())
+        };
+        messages.push(json!({
+            "role": "assistant",
+            "content": assistant_content,
+            "tool_calls": assistant_calls,
+        }));
+
+        for (call_id, tc) in &resolved {
+            let args: Value =
+                serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+            let started = Instant::now();
+            let allowed = job
+                .approve_tool(call_id, &tc.name, &tc.arguments)
+                .await;
+            let output = if allowed {
+                job.execute_tool(call_id, &tc.name, &args).await
+            } else {
+                "Tool call denied by user.".to_string()
+            };
+            job.emit_tool_result(
+                call_id,
+                &tc.name,
+                &args,
+                &output,
+                !allowed,
+                started.elapsed().as_millis() as i64,
+            );
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": output,
+            }));
+        }
+
+        if round == 11 {
+            final_content = content;
+            final_thinking = thinking;
+        }
+    }
+
+    if tools_enabled && !final_content.is_empty() {
+        job.emit_delta(&final_content);
+    }
+
+    if final_content.is_empty() && final_thinking.is_empty() && !cancelled {
+        return Err("empty response from provider".to_string());
+    }
+
+    let (duration_ms, ttft_ms) = job.metrics();
+    let message = {
+        let conn = job.db.lock().map_err(|e| e.to_string())?;
+        let thinking_opt = if final_thinking.is_empty() {
+            None
+        } else {
+            Some(final_thinking.as_str())
+        };
+        let msg = db::insert_message_full(
+            &conn,
+            &job.conversation_id,
+            Some(&job.user_message_id),
+            "assistant",
+            &final_content,
+            thinking_opt,
+            &[],
+            (usage_input > 0).then_some(usage_input),
+            (usage_output > 0).then_some(usage_output),
+            Some(duration_ms),
+            ttft_ms,
+            Some(&job.model),
+            Some(&job.provider_id),
+            &job.take_steps(),
+            job.reasoning_duration(),
+        )
+        .map_err(|e| e.to_string())?;
+        db::set_active_leaf(&conn, &job.conversation_id, &msg.id)
+            .map_err(|e| e.to_string())?;
+        db::touch_conversation(&conn, &job.conversation_id).map_err(|e| e.to_string())?;
+        msg
+    };
+
+    job.finish(message, cancelled);
+    Ok(())
+}

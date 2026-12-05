@@ -1,0 +1,57 @@
+[package]
+name = "germanium"
+version = "0.2.1"
+description = "Germanium — a minimalist local AI chat client"
+authors = ["sb0n3"]
+edition = "2024"
+
+[lib]
+name = "germanium_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset", "unstable"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
+similar = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "io-std"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
+futures-util = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+jsonwebtoken = "9"
+keyring = { version = "3", features = ["windows-native"] }
+scraper = "0.20"
+quick-xml = "0.37"
+pdf-extract = "0.7"
+lopdf = "0.34"
+zip = { version = "~2.1", default-features = false, features = ["deflate"] }
+calamine = "0.26"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+discord-rich-presence = "0.2"
+portable-pty = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Memory",
+  "Win32_System_LibraryLoader",
+] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

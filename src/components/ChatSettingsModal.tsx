@@ -1,0 +1,308 @@
+import { useEffect, useState } from "react";
+import { X } from "lucide-react";
+import { api } from "../lib/api";
+import { useI18n } from "../lib/i18n";
+import { useStore } from "../store";
+import { Button, IconButton, Input, Select } from "./ui";
+
+const TOOLS = [
+  ["webSearch", "tools.webSearch"],
+  ["sandbox", "tools.sandbox"],
+  ["host", "tools.host"],
+  ["memory", "tools.memory"],
+  ["gui", "tools.gui"],
+  ["mcp", "tools.mcp"],
+  ["readUrl", "tools.readUrl"],
+] as const;
+
+const REASONING = ["off", "minimal", "low", "medium", "high"] as const;
+
+export function ChatSettingsModal() {
+  const { t } = useI18n();
+  const id = useStore((s) => s.chatSettingsId);
+  const close = useStore((s) => s.closeChatSettings);
+  const conv = useStore((s) =>
+    s.conversations.find((item) => item.id === s.chatSettingsId) ?? null,
+  );
+  const assistants = useStore((s) => s.assistants);
+  const folders = useStore((s) => s.folders);
+  const providers = useStore((s) => s.providers);
+  const toolSettings = useStore((s) => s.toolSettings);
+  const setMode = useStore((s) => s.setMode);
+  const setTemperature = useStore((s) => s.setTemperature);
+  const applyAssistant = useStore((s) => s.applyAssistant);
+  const clearAssistant = useStore((s) => s.clearAssistant);
+  const setConversationKnowledge = useStore((s) => s.setConversationKnowledge);
+  const setConversationToolState = useStore((s) => s.setConversationToolState);
+  const setConversationFolder = useStore((s) => s.setConversationFolder);
+  const setConversationTags = useStore((s) => s.setConversationTags);
+  const setReasoning = useStore((s) => s.setReasoning);
+
+  const [bases, setBases] = useState<{ id: string; name: string }[]>([]);
+  const [tags, setTags] = useState("");
+  const [temp, setTemp] = useState<number | null>(null);
+
+  useEffect(() => {
+    void api
+      .listKnowledgeBases()
+      .then((list) => setBases(list.map((b) => ({ id: b.id, name: b.name }))))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    setTags(conv?.tags.join(", ") ?? "");
+    setTemp(conv?.temperature ?? null);
+  }, [conv?.id, conv?.tags, conv?.temperature]);
+
+  if (!id || !conv) return null;
+
+  let overrides: Record<string, boolean> = {};
+  try {
+    overrides = conv.toolState ? JSON.parse(conv.toolState) : {};
+  } catch {
+    overrides = {};
+  }
+  const global = toolSettings ?? {
+    webSearch: true,
+    sandbox: true,
+    mcp: true,
+    readUrl: true,
+    host: true,
+    memory: false,
+    gui: false,
+  };
+  const providerKind = providers.find((p) => p.id === conv.providerId)?.kind;
+  const effectiveTemp =
+    temp == null ? null : providerKind === "anthropic" ? Math.min(1, temp) : temp;
+
+  const toggleTool = (key: string, value: boolean) => {
+    void setConversationToolState(
+      conv.id,
+      JSON.stringify({ ...overrides, [key]: value }),
+    );
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div className="backdrop-in absolute inset-0 bg-black/50" onClick={close} />
+      <div className="modal-in surface-raised-strong relative flex max-h-[86vh] w-full max-w-lg flex-col rounded-2xl border border-[var(--border)] bg-[var(--bg-elev)]">
+        <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+          <h2 className="min-w-0 flex-1 truncate text-[14px] font-medium">
+            {t("chatSettings.title")} — {conv.title || t("nav.untitled")}
+          </h2>
+          <IconButton onClick={close} title={t("common.close")}>
+            <X size={16} />
+          </IconButton>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-[12.5px]">
+          <section className="space-y-1.5">
+            <p className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+              {t("context.mode")}
+            </p>
+            <div className="flex gap-1.5">
+              {(["dialog", "agent"] as const).map((mode) => (
+                <Button
+                  key={mode}
+                  size="sm"
+                  variant={conv.mode === mode ? "primary" : "subtle"}
+                  onClick={() => void setMode(mode)}
+                >
+                  {t(mode === "agent" ? "modes.agent" : "modes.dialog")}
+                </Button>
+              ))}
+            </div>
+          </section>
+
+          <section className="grid grid-cols-2 gap-2">
+            <label className="space-y-1">
+              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("assistants.preset")}
+              </span>
+              <Select
+                value={conv.assistantId ?? ""}
+                onChange={(e) => {
+                  if (e.target.value) void applyAssistant(e.target.value);
+                  else void clearAssistant();
+                }}
+                className="w-full"
+              >
+                <option value="">{t("assistants.none")}</option>
+                {assistants.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.name}
+                  </option>
+                ))}
+              </Select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("chat.reasoning")}
+              </span>
+              <Select
+                value={conv.reasoningEffort ?? "off"}
+                onChange={(e) => void setReasoning(e.target.value)}
+                className="w-full"
+              >
+                {REASONING.map((level) => (
+                  <option key={level} value={level}>
+                    {t(`reasoning.${level}`)}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          </section>
+
+          <section className="space-y-1.5">
+            <div className="flex items-baseline justify-between">
+              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("context.temperature")}
+              </span>
+              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                {effectiveTemp == null
+                  ? t("context.temperatureDefault")
+                  : effectiveTemp.toFixed(1)}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={2}
+              step={0.1}
+              value={effectiveTemp ?? 0.7}
+              onChange={(e) => setTemp(Number(e.target.value))}
+              onPointerUp={() => {
+                if (temp != null) void setTemperature(temp);
+              }}
+              className="w-full accent-[var(--accent)]"
+            />
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                [0.1, "context.temperaturePrecise"],
+                [0.7, "context.temperatureBalanced"],
+                [1.0, "context.temperatureCreative"],
+              ].map(([value, key]) => (
+                <Button
+                  key={key as string}
+                  size="sm"
+                  variant={effectiveTemp === value ? "primary" : "subtle"}
+                  onClick={() => {
+                    setTemp(value as number);
+                    void setTemperature(value as number);
+                  }}
+                >
+                  {t(key as string)}
+                </Button>
+              ))}
+              <Button
+                size="sm"
+                variant={temp == null ? "primary" : "subtle"}
+                onClick={() => {
+                  setTemp(null);
+                  void setTemperature(null);
+                }}
+              >
+                {t("context.temperatureDefault")}
+              </Button>
+            </div>
+          </section>
+
+          <section className="space-y-1">
+            <p className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+              {t("tools.chatTitle")}
+            </p>
+            <div className="grid grid-cols-2 gap-1">
+              {TOOLS.map(([key, label]) => {
+                const active =
+                  overrides[key] ?? (global as Record<string, boolean>)[key] ?? true;
+                return (
+                  <label
+                    key={key}
+                    className="flex cursor-pointer items-center gap-2 rounded-md border border-[var(--border)] px-2 py-1 text-[11.5px] text-[var(--text-muted)]"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={active}
+                      onChange={(e) => toggleTool(key, e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    />
+                    {t(label)}
+                  </label>
+                );
+              })}
+            </div>
+          </section>
+
+          {bases.length > 0 && (
+            <label className="block space-y-1">
+              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("knowledge.attach")}
+              </span>
+              <Select
+                value={conv.knowledgeBaseId ?? ""}
+                onChange={(e) =>
+                  void setConversationKnowledge(conv.id, e.target.value || null)
+                }
+                className="w-full"
+              >
+                <option value="">{t("knowledge.none")}</option>
+                {bases.map((base) => (
+                  <option key={base.id} value={base.id}>
+                    {base.name}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          )}
+
+          <section className="grid grid-cols-2 gap-2 border-t border-[var(--border)] pt-3">
+            <label className="space-y-1">
+              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("nav.folder")}
+              </span>
+              <Select
+                value={conv.folderId ?? ""}
+                onChange={(e) =>
+                  void setConversationFolder(conv.id, e.target.value || null)
+                }
+                className="w-full"
+              >
+                <option value="">{t("nav.noFolder")}</option>
+                {folders.map((folder) => (
+                  <option key={folder.id} value={folder.id}>
+                    {folder.name}
+                  </option>
+                ))}
+              </Select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("nav.tags")}
+              </span>
+              <Input
+                value={tags}
+                onChange={(e) => setTags(e.target.value)}
+                onBlur={() =>
+                  void setConversationTags(
+                    conv.id,
+                    tags.split(",").map((tag) => tag.trim()).filter(Boolean),
+                  )
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    void setConversationTags(
+                      conv.id,
+                      tags.split(",").map((tag) => tag.trim()).filter(Boolean),
+                    );
+                  }
+                }}
+                placeholder={t("nav.tagsPlaceholder")}
+                className="h-8 text-[12px]"
+              />
+            </label>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
