@@ -2,7 +2,7 @@
 
 Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.1.1 - beta
+- **Version:** 0.2.1.2 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
@@ -269,6 +269,12 @@ Each increment gets its own 0.1.x release and installer, so 0.2.0 is not one ris
 - **True stdio LSP client** (`lsp.rs`): starts one language server per chat, performs `initialize`/`initialized`, opens project files with `didOpen` and caches `publishDiagnostics`.
 - Presets: Rust (`rust-analyzer`), TypeScript (`typescript-language-server --stdio`), Python (`pylsp`) and custom command via `settings["lsp.command"]`. Language servers are not bundled; if one is missing, the UI reports it.
 - Problems tab: start/stop LSP, scan project files, show live diagnostics with severity, line:column and click-to-open file. The old verification-output parsing remains as a fallback when LSP is off.
+
+### Shipped in 0.2.1.2 — tool execution mode
+
+Settings → Tools now has a **Tool execution mode** selector:
+- **Classic** — one streaming request with an in-memory tool loop, 45 s stream-idle timeout, 300 s per-tool timeout.
+- **Stepwise** — shorter stream-idle timeout (12 s), 90 s per-tool timeout, stop checked before every tool; closer to OpenCode's step-based behaviour without the full durable-step rewrite.
 
 ### Not yet in 0.2.1.1
 

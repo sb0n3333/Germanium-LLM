@@ -1263,6 +1263,8 @@ function ToolsTab() {
   const setConfirmMode = useStore((s) => s.setConfirmMode);
   const toolSettings = useStore((s) => s.toolSettings);
   const saveToolSettings = useStore((s) => s.saveToolSettings);
+  const toolMode = useStore((s) => s.toolMode);
+  const setToolMode = useStore((s) => s.setToolMode);
   const searchConfig = useStore((s) => s.searchConfig);
   const saveSearchConfig = useStore((s) => s.saveSearchConfig);
   const sandboxConfig = useStore((s) => s.sandboxConfig);
@@ -1623,6 +1625,23 @@ function ToolsTab() {
             />
           </label>
         ))}
+        <Field label={t("tools.mode")}>
+          <div className="space-y-2">
+            <Select
+              value={toolMode}
+              onChange={(event) =>
+                void setToolMode(event.target.value as "classic" | "stepwise")
+              }
+              className="w-full"
+            >
+              <option value="classic">{t("tools.modeClassic")}</option>
+              <option value="stepwise">{t("tools.modeStepwise")}</option>
+            </Select>
+            <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+              {t("tools.modeHint")}
+            </p>
+          </div>
+        </Field>
       </div>
 
       <div className="space-y-3 border-t border-[var(--border)] pt-4">

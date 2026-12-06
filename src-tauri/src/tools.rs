@@ -4,6 +4,33 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 pub const TOOLS_SETTING: &str = "tools.global";
+pub const TOOL_MODE_SETTING: &str = "tools.executionMode";
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolExecutionMode {
+    /// Single streaming request with an in-memory tool loop (original Germanium).
+    Classic,
+    /// Shorter idle windows, per-tool timeouts and stop checks between steps.
+    Stepwise,
+}
+
+impl Default for ToolExecutionMode {
+    fn default() -> Self {
+        Self::Classic
+    }
+}
+
+pub fn load_mode(conn: &Connection) -> ToolExecutionMode {
+    crate::db::get_setting(conn, TOOL_MODE_SETTING)
+        .and_then(|raw| serde_json::from_str::<ToolExecutionMode>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_mode(conn: &Connection, mode: ToolExecutionMode) -> Result<(), String> {
+    let raw = serde_json::to_string(&mode).map_err(|e| e.to_string())?;
+    crate::db::set_setting(conn, TOOL_MODE_SETTING, &raw).map_err(|e| e.to_string())
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]

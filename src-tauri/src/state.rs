@@ -25,7 +25,7 @@ impl AppState {
         Self {
             db: Arc::new(Mutex::new(db)),
             client: reqwest::Client::builder()
-                .user_agent("Germanium/0.2.1.1")
+                .user_agent("Germanium/0.2.1.2")
                 .connect_timeout(Duration::from_secs(30))
                 .timeout(Duration::from_secs(600))
                 .build()

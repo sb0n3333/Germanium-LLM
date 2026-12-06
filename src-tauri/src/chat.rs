@@ -191,6 +191,10 @@ pub async fn send_chat(
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         tools::effective(&conn, conv.tool_state.as_deref())
     };
+    let tool_mode = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        tools::load_mode(&conn)
+    };
 
     let search_tool = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
@@ -477,6 +481,7 @@ pub async fn send_chat(
         reasoning_effort,
         temperature: conv.temperature,
         confirm_mode,
+        tool_mode,
         search_tool,
         sandbox,
         host,
@@ -1394,6 +1399,7 @@ struct StreamJob {
     reasoning_effort: Option<String>,
     temperature: Option<f64>,
     confirm_mode: String,
+    tool_mode: tools::ToolExecutionMode,
     search_tool: Option<SearchToolConfig>,
     sandbox: Option<SandboxSettings>,
     host: Option<host::HostSettings>,
@@ -1615,6 +1621,29 @@ impl StreamJob {
     fn store_diff(&self, call_id: &str, diff: DiffStat) {
         if let Ok(mut diffs) = self.tool_diffs.lock() {
             diffs.insert(call_id.to_string(), diff);
+        }
+    }
+
+    fn stream_idle_secs(&self) -> u64 {
+        match self.tool_mode {
+            tools::ToolExecutionMode::Stepwise => 12,
+            tools::ToolExecutionMode::Classic => 45,
+        }
+    }
+
+    async fn run_tool(&self, call_id: &str, name: &str, args: &Value) -> String {
+        if self.cancel.load(Ordering::SeqCst) {
+            return "Tool call cancelled.".to_string();
+        }
+        let secs = match self.tool_mode {
+            tools::ToolExecutionMode::Stepwise => 90,
+            tools::ToolExecutionMode::Classic => 300,
+        };
+        match tokio::time::timeout(Duration::from_secs(secs), self.execute_tool(call_id, name, args))
+            .await
+        {
+            Ok(output) => output,
+            Err(_) => format!("{name} timed out after {secs}s"),
         }
     }
 
@@ -2680,7 +2709,18 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
         let mut finished = false;
         let mut round_cancelled = false;
 
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    if job.cancel.load(Ordering::SeqCst) {
+                        round_cancelled = true;
+                        break;
+                    }
+                    return Err("stream stalled while waiting for provider data".to_string());
+                }
+            };
             if job.cancel.load(Ordering::SeqCst) {
                 round_cancelled = true;
                 break;
@@ -2818,7 +2858,7 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
             let started = Instant::now();
             let allowed = job.approve_tool(id, name, args).await;
             let output = if allowed {
-                job.execute_tool(id, name, &arguments).await
+                job.run_tool(id, name, &arguments).await
             } else {
                 "Tool call denied by user.".to_string()
             };
@@ -2950,7 +2990,18 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
         let mut finished = false;
         let mut round_cancelled = false;
 
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    if job.cancel.load(Ordering::SeqCst) {
+                        round_cancelled = true;
+                        break;
+                    }
+                    return Err("stream stalled while waiting for provider data".to_string());
+                }
+            };
             if job.cancel.load(Ordering::SeqCst) {
                 round_cancelled = true;
                 break;
@@ -3050,7 +3101,7 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
             let started = Instant::now();
             let allowed = job.approve_tool(id, name, &args.to_string()).await;
             let output = if allowed {
-                job.execute_tool(id, name, args).await
+                job.run_tool(id, name, args).await
             } else {
                 "Tool call denied by user.".to_string()
             };
@@ -3169,7 +3220,18 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
         let mut finished = false;
         let mut round_cancelled = false;
 
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    if job.cancel.load(Ordering::SeqCst) {
+                        round_cancelled = true;
+                        break;
+                    }
+                    return Err("stream stalled while waiting for provider data".to_string());
+                }
+            };
             if job.cancel.load(Ordering::SeqCst) {
                 round_cancelled = true;
                 break;
@@ -3312,7 +3374,7 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
                 .approve_tool(call_id, &tc.name, &tc.arguments)
                 .await;
             let output = if allowed {
-                job.execute_tool(call_id, &tc.name, &args).await
+                job.run_tool(call_id, &tc.name, &args).await
             } else {
                 "Tool call denied by user.".to_string()
             };

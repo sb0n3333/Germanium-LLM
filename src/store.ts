@@ -21,6 +21,7 @@ import {
   type SandboxConfig,
   type SearchConfig,
   type ToolSettings,
+  type ToolExecutionMode,
   type ToolStep,
 } from "./lib/api";
 import { matchesModelType } from "./lib/modelNames";
@@ -215,6 +216,7 @@ type Store = {
   integrations: IntegrationsConfig;
   mcpServers: McpServerConfig[];
   toolSettings: ToolSettings | null;
+  toolMode: ToolExecutionMode;
   modelRoles: Record<string, ModelTarget>;
   chatDefault: ModelTarget | null;
   defaultProvider: string | null;
@@ -292,6 +294,7 @@ type Store = {
     aimpEnabled: boolean,
   ) => Promise<void>;
   loadToolSettings: () => Promise<void>;
+  setToolMode: (mode: ToolExecutionMode) => Promise<void>;
   saveToolSettings: (settings: ToolSettings) => Promise<void>;
   setModelRole: (role: ModelRoleKey, target: ModelTarget | null) => Promise<void>;
   setConversationToolState: (
@@ -605,6 +608,7 @@ export const useStore = create<Store>((set, get) => ({
   },
   mcpServers: [],
   toolSettings: null,
+  toolMode: "classic",
   modelRoles: {},
   chatDefault: null,
   defaultProvider: null,
@@ -873,7 +877,19 @@ export const useStore = create<Store>((set, get) => ({
 
   loadToolSettings: async () => {
     try {
-      set({ toolSettings: await api.getToolSettings() });
+      const [settings, mode] = await Promise.all([
+        api.getToolSettings(),
+        api.getToolMode(),
+      ]);
+      set({ toolSettings: settings, toolMode: mode });
+    } catch (e) {
+      set({ error: String(e) });
+    }
+  },
+
+  setToolMode: async (mode) => {
+    try {
+      set({ toolMode: await api.setToolMode(mode) });
     } catch (e) {
       set({ error: String(e) });
     }

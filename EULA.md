@@ -1,7 +1,7 @@
 # Germanium — End User License Agreement (EULA)
 
 **Product:** Germanium (working title)
-**Version:** 0.2.1.1 - BETA
+**Version:** 0.2.1.2 - BETA
 **Developer:** sb0n3
 **Copyright:** © 2026 sb0n3. All rights reserved.
 **Last updated:** 5 December 2026

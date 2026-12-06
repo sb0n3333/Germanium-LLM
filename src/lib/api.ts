@@ -271,6 +271,8 @@ export type McpServerConfig = {
   disabledTools: string[];
 };
 
+export type ToolExecutionMode = "classic" | "stepwise";
+
 export type ToolSettings = {
   webSearch: boolean;
   sandbox: boolean;
@@ -669,6 +671,9 @@ export const api = {
   getToolSettings: () => invoke<ToolSettings>("get_tool_settings"),
   setToolSettings: (settings: ToolSettings) =>
     invoke<ToolSettings>("set_tool_settings", { settings }),
+  getToolMode: () => invoke<ToolExecutionMode>("get_tool_mode"),
+  setToolMode: (mode: ToolExecutionMode) =>
+    invoke<ToolExecutionMode>("set_tool_mode", { mode }),
   setConversationToolState: (id: string, toolState: string | null) =>
     invoke<string | null>("set_conversation_tool_state", { id, toolState }),
   switchBranch: (conversationId: string, messageId: string, direction: number) =>

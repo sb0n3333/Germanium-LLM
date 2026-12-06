@@ -135,6 +135,8 @@ pub fn run() {
             commands::set_conversation_prompt,
             commands::get_tool_settings,
             commands::set_tool_settings,
+            commands::get_tool_mode,
+            commands::set_tool_mode,
             commands::set_conversation_tool_state,
             commands::switch_branch,
             commands::fork_conversation,

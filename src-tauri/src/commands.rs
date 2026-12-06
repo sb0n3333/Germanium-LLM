@@ -1026,6 +1026,22 @@ pub fn set_conversation_prompt(
 }
 
 #[tauri::command]
+pub fn get_tool_mode(state: State<'_, AppState>) -> Result<tools::ToolExecutionMode, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(tools::load_mode(&conn))
+}
+
+#[tauri::command]
+pub fn set_tool_mode(
+    state: State<'_, AppState>,
+    mode: tools::ToolExecutionMode,
+) -> Result<tools::ToolExecutionMode, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    tools::save_mode(&conn, mode)?;
+    Ok(tools::load_mode(&conn))
+}
+
+#[tauri::command]
 pub fn get_tool_settings(state: State<'_, AppState>) -> Result<ToolSettings, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     Ok(tools::load(&conn))
