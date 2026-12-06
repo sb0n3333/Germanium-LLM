@@ -2,7 +2,7 @@
 
 Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.1.2 - beta
+- **Version:** 0.2.1.3 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
@@ -269,6 +269,16 @@ Each increment gets its own 0.1.x release and installer, so 0.2.0 is not one ris
 - **True stdio LSP client** (`lsp.rs`): starts one language server per chat, performs `initialize`/`initialized`, opens project files with `didOpen` and caches `publishDiagnostics`.
 - Presets: Rust (`rust-analyzer`), TypeScript (`typescript-language-server --stdio`), Python (`pylsp`) and custom command via `settings["lsp.command"]`. Language servers are not bundled; if one is missing, the UI reports it.
 - Problems tab: start/stop LSP, scan project files, show live diagnostics with severity, line:column and click-to-open file. The old verification-output parsing remains as a fallback when LSP is off.
+
+### Shipped in 0.2.1.3 — OpenCode-Variant (Experimental)
+
+A third tool mode, **OpenCode-Variant (Experimental)**, for OpenAI-compatible providers:
+- one explicit model request per step, with the conversation rebuilt from a persisted checkpoint (`opencode.steps.<request>`) instead of a purely in-memory loop;
+- tool states written to `messages.steps_json` with `running` → `completed`/`denied` before and after execution;
+- 12 s stream-idle timeout, 90 s per-tool timeout, stop checked before each tool;
+- final assistant message emitted with all accumulated steps.
+
+Still not full OpenCode parity: Anthropic/Gemini adapters fall back to Classic, steps are not resumed after an app restart, tools are not parallel fibers, and there is no durable permission/approval model.
 
 ### Shipped in 0.2.1.2 — tool execution mode
 

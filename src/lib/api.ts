@@ -271,7 +271,7 @@ export type McpServerConfig = {
   disabledTools: string[];
 };
 
-export type ToolExecutionMode = "classic" | "stepwise";
+export type ToolExecutionMode = "classic" | "stepwise" | "opencode";
 
 export type ToolSettings = {
   webSearch: boolean;

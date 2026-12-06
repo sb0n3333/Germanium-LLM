@@ -1636,6 +1636,7 @@ function ToolsTab() {
             >
               <option value="classic">{t("tools.modeClassic")}</option>
               <option value="stepwise">{t("tools.modeStepwise")}</option>
+              <option value="opencode">{t("tools.modeOpencode")}</option>
             </Select>
             <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
               {t("tools.modeHint")}

@@ -696,6 +696,26 @@ pub struct MessageStep {
     pub duration_ms: Option<i64>,
     #[serde(default)]
     pub diff: Option<DiffStat>,
+    #[serde(default = "default_step_status")]
+    pub status: String,
+}
+
+fn default_step_status() -> String {
+    "completed".to_string()
+}
+
+pub fn set_message_steps(
+    conn: &Connection,
+    id: &str,
+    steps: &[MessageStep],
+) -> rusqlite::Result<()> {
+    let raw = serde_json::to_string(steps)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    conn.execute(
+        "UPDATE messages SET steps_json = ?1 WHERE id = ?2",
+        params![raw, id],
+    )?;
+    Ok(())
 }
 
 #[derive(Serialize, Clone)]

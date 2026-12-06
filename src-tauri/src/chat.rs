@@ -1516,6 +1516,7 @@ impl StreamJob {
                 denied,
                 duration_ms: Some(duration_ms),
                 diff: diff.clone(),
+                status: "completed".to_string(),
             });
         }
         let _ = self.app.emit(
@@ -1627,6 +1628,7 @@ impl StreamJob {
     fn stream_idle_secs(&self) -> u64 {
         match self.tool_mode {
             tools::ToolExecutionMode::Stepwise => 12,
+            tools::ToolExecutionMode::Opencode => 12,
             tools::ToolExecutionMode::Classic => 45,
         }
     }
@@ -1637,6 +1639,7 @@ impl StreamJob {
         }
         let secs = match self.tool_mode {
             tools::ToolExecutionMode::Stepwise => 90,
+            tools::ToolExecutionMode::Opencode => 90,
             tools::ToolExecutionMode::Classic => 300,
         };
         match tokio::time::timeout(Duration::from_secs(secs), self.execute_tool(call_id, name, args))
@@ -3160,7 +3163,230 @@ async fn run(job: StreamJob) {
     }
 }
 
+async fn run_opencode(job: &StreamJob) -> Result<(), String> {
+    let url = format!(
+        "{}/chat/completions",
+        job.base_url.trim().trim_end_matches('/')
+    );
+    let checkpoint = format!("opencode.steps.{}", job.request_id);
+    let mut messages = {
+        let conn = job.db.lock().map_err(|e| e.to_string())?;
+        db::get_setting(&conn, &checkpoint)
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+            .unwrap_or_else(|| job.messages.clone())
+    };
+    let definitions = tool_definitions(job);
+    let tools_enabled = job.search_tool.is_some()
+        || job.sandbox.is_some()
+        || job.host.is_some()
+        || job.memory
+        || job.gui
+        || job.workspace.is_some()
+        || job.read_url
+        || !job.mcp_tools.is_empty();
+
+    let mut final_content = String::new();
+    let mut final_thinking = String::new();
+    let mut cancelled = false;
+    let mut usage_input = 0i64;
+    let mut usage_output = 0i64;
+
+    let persist_steps = |steps: &[MessageStep]| {
+        if let Ok(conn) = job.db.lock() {
+            let _ = db::set_message_steps(&conn, &job.user_message_id, steps);
+        }
+    };
+
+    for round in 0..12 {
+        if job.cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        let mut body = json!({
+            "model": job.model,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "messages": messages,
+        });
+        if let Some(effort) = job.reasoning_effort.as_ref() {
+            body["reasoning_effort"] = json!(effort);
+        }
+        if tools_enabled {
+            body["tools"] = definitions.clone();
+            body["tool_choice"] = json!("auto");
+        }
+        let mut request = job.client.post(&url).json(&body);
+        if let Some(key) = job.api_key.as_ref() {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.map_err(|e| e.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!("HTTP {}: {}", status.as_u16(), text.chars().take(800).collect::<String>()));
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut buffer = String::new();
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
+        let mut finished = false;
+        let mut round_cancelled = false;
+
+        loop {
+            let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    if job.cancel.load(Ordering::SeqCst) {
+                        round_cancelled = true;
+                        break;
+                    }
+                    return Err("stream stalled while waiting for provider data".to_string());
+                }
+            };
+            if job.cancel.load(Ordering::SeqCst) {
+                round_cancelled = true;
+                break;
+            }
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+            while let Some(index) = buffer.find("\n\n") {
+                let event: String = buffer[..index].to_string();
+                buffer.drain(..index + 2);
+                for line in event.lines() {
+                    let Some(data) = line.trim().strip_prefix("data:") else { continue };
+                    let data = data.trim();
+                    if data == "[DONE]" {
+                        finished = true;
+                        break;
+                    }
+                    if let Ok(value) = serde_json::from_str::<Value>(data) {
+                        if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+                            if let Some(v) = usage["prompt_tokens"].as_i64() { usage_input = usage_input.max(v); }
+                            if let Some(v) = usage["completion_tokens"].as_i64() { usage_output = usage_output.max(v); }
+                        }
+                        let choices = value["choices"].as_array();
+                        let Some(delta) = choices.and_then(|c| c.first()).map(|c| &c["delta"]) else { continue };
+                        if let Some(text) = delta["content"].as_str() {
+                            if !text.is_empty() {
+                                content.push_str(text);
+                                job.mark_first_token();
+                                job.mark_reasoning_done();
+                            }
+                        }
+                        if let Some(text) = delta["reasoning_content"].as_str() {
+                            thinking.push_str(text);
+                            job.emit_reasoning(text);
+                        }
+                        if let Some(list) = delta["tool_calls"].as_array() {
+                            for call in list {
+                                let index = call["index"].as_u64().unwrap_or(0) as usize;
+                                let entry = calls.entry(index).or_insert_with(|| ToolCallAccum {
+                                    id: String::new(), name: String::new(), arguments: String::new(),
+                                });
+                                if let Some(id) = call["id"].as_str() { entry.id = id.to_string(); }
+                                if let Some(name) = call["function"]["name"].as_str() { entry.name = name.to_string(); }
+                                if let Some(args) = call["function"]["arguments"].as_str() { entry.arguments.push_str(args); }
+                            }
+                        }
+                        if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
+                            if reason == "stop" || reason == "tool_calls" { finished = true; }
+                        }
+                    }
+                }
+                if finished { break; }
+            }
+            if finished { break; }
+        }
+        if round_cancelled {
+            cancelled = true;
+            break;
+        }
+
+        let ordered: Vec<(String, String, String)> = calls
+            .into_iter()
+            .map(|(_, call)| (call.id, call.name, call.arguments))
+            .collect();
+        if ordered.is_empty() {
+            final_content = content;
+            final_thinking = thinking;
+            break;
+        }
+
+        messages.push(json!({
+            "role": "assistant",
+            "content": content,
+            "tool_calls": ordered.iter().map(|(id, name, args)| json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": args }
+            })).collect::<Vec<_>>()
+        }));
+
+        let mut steps: Vec<MessageStep> = Vec::new();
+        let mut results = Vec::new();
+        for (id, name, args) in &ordered {
+            if job.cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            let arguments: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+            let started = Instant::now();
+            let allowed = job.approve_tool(id, name, args).await;
+            let mut step = MessageStep {
+                kind: "tool".to_string(),
+                name: name.clone(),
+                args: args.clone(),
+                output: String::new(),
+                denied: !allowed,
+                duration_ms: None,
+                diff: None,
+                status: "running".to_string(),
+            };
+            steps.push(step.clone());
+            persist_steps(&steps);
+            let output = if allowed {
+                job.run_tool(id, name, &arguments).await
+            } else {
+                "Tool call denied by user.".to_string()
+            };
+            step.output = output.chars().take(300).collect();
+            step.duration_ms = Some(started.elapsed().as_millis() as i64);
+            step.status = if allowed { "completed" } else { "denied" }.to_string();
+            if let Some(last) = steps.last_mut() { *last = step.clone(); }
+            persist_steps(&steps);
+            job.emit_tool_result(id, name, &arguments, &output, !allowed, step.duration_ms.unwrap_or(0));
+            results.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": output
+            }));
+        }
+        if cancelled { break; }
+        for result in results {
+            messages.push(result);
+        }
+
+        if let Ok(conn) = job.db.lock() {
+            if let Ok(raw) = serde_json::to_string(&messages) {
+                let _ = db::set_setting(&conn, &checkpoint, &raw);
+            }
+        }
+        if round == 11 {
+            final_content = content;
+            final_thinking = thinking;
+        }
+    }
+
+    finish_native(job, final_content, final_thinking, usage_input, usage_output, cancelled, true)
+}
+
 async fn run_agent(job: &StreamJob) -> Result<(), String> {
+    if job.tool_mode == tools::ToolExecutionMode::Opencode {
+        return run_opencode(job).await;
+    }
     let url = format!(
         "{}/chat/completions",
         job.base_url.trim().trim_end_matches('/')

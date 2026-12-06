@@ -13,6 +13,9 @@ pub enum ToolExecutionMode {
     Classic,
     /// Shorter idle windows, per-tool timeouts and stop checks between steps.
     Stepwise,
+    /// Experimental OpenCode-style loop: one request per step, history reloaded
+    /// from a checkpoint and tool states persisted before/after execution.
+    Opencode,
 }
 
 impl Default for ToolExecutionMode {

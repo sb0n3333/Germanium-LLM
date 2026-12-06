@@ -369,6 +369,7 @@
   "tools.mode": "Tool execution mode",
   "tools.modeClassic": "Classic (one request, in-memory loop)",
   "tools.modeStepwise": "Stepwise (short idle timeout, per-tool timeout)",
+  "tools.modeOpencode": "OpenCode-Variant (Experimental)",
   "tools.modeHint": "Stepwise stops faster and fails a stalled tool instead of waiting. Classic allows long reasoning between tool calls.",
   "tools.memory": "Cross-chat memory",
   "tools.memoryOn": "Cross-chat memory is on for this chat (click to turn off)",
