@@ -238,6 +238,8 @@ type Store = {
   theme: Theme;
   customTheme: ThemeColors;
   stylePack: StylePack;
+  aeroBlur: number;
+  aeroTint: string;
   setCustomTheme: (patch: Partial<ThemeColors>) => void;
   resetCustomTheme: () => void;
   sidebarWidth: number;
@@ -391,6 +393,8 @@ type Store = {
 
   setTheme: (theme: Theme) => void;
   setStylePack: (style: StylePack) => void;
+  setAeroBlur: (value: number) => void;
+  setAeroTint: (value: string) => void;
   setUiScale: (scale: number) => void;
   setConfirmMode: (mode: ConfirmMode) => void;
   openSettings: (tab?: SettingsTab) => void;
@@ -627,6 +631,8 @@ export const useStore = create<Store>((set, get) => ({
 
   theme: loadTheme(),
   stylePack: loadStylePack(),
+  aeroBlur: Number(localStorage.getItem("germanium.aeroBlur")) || 18,
+  aeroTint: localStorage.getItem("germanium.aeroTint") || "#7aa7d9",
   customTheme: loadCustomTheme(),
   sidebarWidth: loadSidebarWidth(),
   sidebarCollapsed: loadSidebarCollapsed(),
@@ -1990,6 +1996,17 @@ export const useStore = create<Store>((set, get) => ({
   setStylePack: (stylePack) => {
     localStorage.setItem("germanium.stylePack", stylePack);
     set({ stylePack });
+  },
+
+  setAeroBlur: (value) => {
+    const aeroBlur = Math.min(40, Math.max(0, Math.round(value)));
+    localStorage.setItem("germanium.aeroBlur", String(aeroBlur));
+    set({ aeroBlur });
+  },
+
+  setAeroTint: (value) => {
+    localStorage.setItem("germanium.aeroTint", value);
+    set({ aeroTint: value });
   },
 
   setCustomTheme: (patch) => {

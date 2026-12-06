@@ -148,6 +148,10 @@ function GeneralTab() {
   const setTheme = useStore((s) => s.setTheme);
   const stylePack = useStore((s) => s.stylePack);
   const setStylePack = useStore((s) => s.setStylePack);
+  const aeroBlur = useStore((s) => s.aeroBlur);
+  const setAeroBlur = useStore((s) => s.setAeroBlur);
+  const aeroTint = useStore((s) => s.aeroTint);
+  const setAeroTint = useStore((s) => s.setAeroTint);
   const uiScale = useStore((s) => s.uiScale);
   const setUiScale = useStore((s) => s.setUiScale);
   const profile = useStore((s) => s.profile);
@@ -286,6 +290,35 @@ function GeneralTab() {
           ))}
         </div>
       </Field>
+
+      {(stylePack === "aero" || stylePack === "hybrid-aero") && (
+        <Field label={t("aero.title")} hint={t("aero.hint")}>
+          <div className="space-y-2">
+            <label className="flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
+              <span className="w-24 shrink-0">{t("aero.blur")}</span>
+              <input
+                type="range"
+                min={0}
+                max={40}
+                value={aeroBlur}
+                onChange={(e) => setAeroBlur(Number(e.target.value))}
+                className="flex-1 accent-[var(--accent)]"
+              />
+              <span className="w-10 shrink-0 text-right font-mono">{aeroBlur}px</span>
+            </label>
+            <label className="flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
+              <span className="w-24 shrink-0">{t("aero.tint")}</span>
+              <input
+                type="color"
+                value={aeroTint}
+                onChange={(e) => setAeroTint(e.target.value)}
+                className="h-7 w-12 cursor-pointer rounded border border-[var(--border)] bg-transparent"
+              />
+              <span className="font-mono text-[11px]">{aeroTint}</span>
+            </label>
+          </div>
+        </Field>
+      )}
 
       {theme === "custom" && <ThemeEditor />}
 

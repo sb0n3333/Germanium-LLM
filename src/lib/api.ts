@@ -893,6 +893,8 @@ export const api = {
   ptyResize: (id: string, cols: number, rows: number) =>
     invoke<void>("pty_resize", { id, cols, rows }),
   ptyClose: (id: string) => invoke<void>("pty_close", { id }),
+  trayToggle: () => invoke<void>("tray_toggle"),
+  trayQuit: () => invoke<void>("tray_quit"),
   browserCreate: (label: string, url: string, bounds: BrowserBounds) =>
     invoke<BrowserState>("browser_create", { label, url, bounds }),
   browserSetBounds: (label: string, bounds: BrowserBounds) =>

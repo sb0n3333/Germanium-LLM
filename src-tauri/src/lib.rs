@@ -24,6 +24,7 @@ mod state;
 mod tasks;
 mod terminal;
 mod tools;
+mod tray;
 mod vertex;
 mod verify;
 mod video;
@@ -56,6 +57,7 @@ pub fn run() {
             let conn = rusqlite::Connection::open(db_path)?;
             db::init(&conn)?;
             app.manage(state::AppState::new(conn));
+            tray::setup(app.handle())?;
             tasks::start_scheduler(app.handle().clone());
             Ok(())
         })
@@ -173,6 +175,8 @@ pub fn run() {
             terminal::pty_write,
             terminal::pty_resize,
             terminal::pty_close,
+            tray::tray_toggle,
+            tray::tray_quit,
             browser::browser_create,
             browser::browser_set_bounds,
             browser::browser_set_visible,

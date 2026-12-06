@@ -14,6 +14,7 @@ import {
   FolderPlus,
   Image as ImageIcon,
   MessageSquare,
+  Minimize2,
   Moon,
   MoreVertical,
   PanelLeftClose,
@@ -48,6 +49,7 @@ export function Sidebar() {
   const newConversation = useStore((s) => s.newConversation);
   const removeConversation = useStore((s) => s.removeConversation);
   const setConversationPinned = useStore((s) => s.setConversationPinned);
+  const setConversationFolder = useStore((s) => s.setConversationFolder);
   const openChatSettings = useStore((s) => s.openChatSettings);
   const saveFolder = useStore((s) => s.saveFolder);
   const deleteFolder = useStore((s) => s.deleteFolder);
@@ -67,6 +69,8 @@ export function Sidebar() {
   const [searching, setSearching] = useState(false);
   const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState<string | null>(null);
 
   const startResize = (event: ReactPointerEvent) => {
     event.preventDefault();
@@ -138,7 +142,20 @@ export function Sidebar() {
   };
 
   const renderItem = (c: Conversation) => (
-    <div key={c.id} className="relative">
+    <div
+      key={c.id}
+      draggable
+      onDragStart={(event) => {
+        setDraggedId(c.id);
+        event.dataTransfer.setData("text/plain", c.id);
+        event.dataTransfer.effectAllowed = "move";
+      }}
+      onDragEnd={() => {
+        setDraggedId(null);
+        setDragOver(null);
+      }}
+      className={cx("relative", draggedId === c.id && "opacity-50")}
+    >
       <div
         onClick={() => void selectConversation(c.id)}
         data-context-conversation={c.id}
@@ -231,6 +248,12 @@ export function Sidebar() {
         <div className="flex-1" />
         <IconButton onClick={toggleSidebar} title={t("nav.hideSidebar")}>
           <PanelLeftClose size={17} />
+        </IconButton>
+        <IconButton
+          onClick={() => void api.trayToggle()}
+          title={t("nav.tray")}
+        >
+          <Minimize2 size={16} />
         </IconButton>
         <IconButton onClick={() => void newConversation()} title={t("nav.newChat")}>
           <Plus size={18} />
@@ -437,7 +460,26 @@ export function Sidebar() {
               const isCollapsed = collapsed[folder.id];
               return (
                 <div key={folder.id}>
-                  <div className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
+                  <div
+                    onDragOver={(event) => {
+                      event.preventDefault();
+                      event.dataTransfer.dropEffect = "move";
+                      setDragOver(folder.id);
+                    }}
+                    onDragLeave={() => setDragOver(null)}
+                    onDrop={(event) => {
+                      event.preventDefault();
+                      const id =
+                        event.dataTransfer.getData("text/plain") || draggedId;
+                      if (id) void setConversationFolder(id, folder.id);
+                      setDraggedId(null);
+                      setDragOver(null);
+                    }}
+                    className={cx(
+                      "flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)]",
+                      dragOver === folder.id && "bg-[var(--accent-soft)] outline outline-1 outline-[var(--accent)]",
+                    )}
+                  >
                     <button
                       onClick={() => toggleFolder(folder.id)}
                       className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
@@ -480,7 +522,26 @@ export function Sidebar() {
               );
             })}
 
-            <div className="space-y-0.5">
+            <div
+              onDragOver={(event) => {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                setDragOver("unfiled");
+              }}
+              onDragLeave={() => setDragOver(null)}
+              onDrop={(event) => {
+                event.preventDefault();
+                const id =
+                  event.dataTransfer.getData("text/plain") || draggedId;
+                if (id) void setConversationFolder(id, null);
+                setDraggedId(null);
+                setDragOver(null);
+              }}
+              className={cx(
+                "min-h-6 space-y-0.5 rounded-lg",
+                dragOver === "unfiled" && "bg-[var(--accent-soft)] outline outline-1 outline-[var(--accent)]",
+              )}
+            >
               {unfiled.map(renderItem)}
             </div>
 

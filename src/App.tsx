@@ -111,6 +111,8 @@ export default function App() {
   const ready = useStore((s) => s.ready);
   const theme = useStore((s) => s.theme);
   const stylePack = useStore((s) => s.stylePack);
+  const aeroBlur = useStore((s) => s.aeroBlur);
+  const aeroTint = useStore((s) => s.aeroTint);
   const view = useStore((s) => s.view);
   const uiScale = useStore((s) => s.uiScale);
   const customTheme = useStore((s) => s.customTheme);
@@ -158,7 +160,9 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.dataset.style = stylePack;
-  }, [stylePack]);
+    document.documentElement.style.setProperty("--aero-blur", `${aeroBlur}px`);
+    document.documentElement.style.setProperty("--aero-tint", aeroTint);
+  }, [stylePack, aeroBlur, aeroTint]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {

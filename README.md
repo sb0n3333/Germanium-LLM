@@ -270,6 +270,12 @@ Each increment gets its own 0.1.x release and installer, so 0.2.0 is not one ris
 - Presets: Rust (`rust-analyzer`), TypeScript (`typescript-language-server --stdio`), Python (`pylsp`) and custom command via `settings["lsp.command"]`. Language servers are not bundled; if one is missing, the UI reports it.
 - Problems tab: start/stop LSP, scan project files, show live diagnostics with severity, line:column and click-to-open file. The old verification-output parsing remains as a fallback when LSP is off.
 
+### Shipped in 0.2.1-3 RC2
+
+- **Aero glass**: Windows 7-style translucent, blurred chrome with configurable blur radius and tint (Settings → General → Aero glass). Applies to Aero and hybrid-Aero schemes.
+- **Minimize to tray**: closing the window hides it to the system tray instead of quitting; tray menu has Show / Hide / Quit, left-click toggles the window. Background tasks keep running while hidden.
+- **Drag & drop chats into folders**: drag a conversation onto a folder header to file it, or onto the unfiled area to remove it from a folder.
+
 ### Shipped in 0.2.1.3 — OpenCode-Variant (Experimental)
 
 A third tool mode, **OpenCode-Variant (Experimental)**, for OpenAI-compatible providers:
