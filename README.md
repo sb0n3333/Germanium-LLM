@@ -1,8 +1,8 @@
-﻿# Germanium
+# Germanium
 
 Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.1.4 - beta
+- **Version:** 0.2.1.6 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
@@ -12,7 +12,7 @@ Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
 ### Providers and models
 
-- OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, ProxyAPI, Groq, Ollama, LM Studio, вЂ¦)
+- OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, ProxyAPI, Groq, Ollama, LM Studio, …)
 - Native **Anthropic Messages API** (`/v1/messages`)
 - Native **Google Gemini AI Studio** API (`generativelanguage.googleapis.com`)
 - **Google Vertex AI**: Gemini models through a service account key (OAuth2), with project, location and a curated model list
@@ -32,7 +32,7 @@ Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 - Tool execution modes: Classic, Stepwise and experimental OpenCode-Variant; SSE stream-idle timeouts prevent endless "thinking"
 - Message queue: type and send while the assistant is still answering; queued messages are sent automatically
 - `/compact` summarises the whole conversation into a numbered English context file and continues from it
-- **Cross-chat memory**: facts saved with the brain button, memory tools or `/remember` are available in other chats; edit or disable them in Settings в†’ Tools
+- **Cross-chat memory**: facts saved with the brain button, memory tools or `/remember` are available in other chats; edit or disable them in Settings → Tools
 - `/clear`, `/agent`, `/dialog` slash commands
 - Per-reply metrics under each assistant message: input/output tokens, generation speed (tok/s) and total request time
 - Each assistant message shows the model that actually produced it (older messages fall back to the conversation model)
@@ -40,8 +40,8 @@ Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 - Editable user messages: press Send to create a version branch or a new chat fork; drafts survive closing the editor
 - Custom system instructions, global in Settings and overridable per chat
 - Context panel with token usage, remaining context and estimated chat cost in RUB/USD
-- **Temperature mode**: slider 0.0вЂ“2.0 with Precise (0.1), Balanced (0.7), Creative (1.0) and provider default presets; saved per chat, copied from assistant presets, clamped to 1.0 for Anthropic, with a reasoning-model hint
-- **Agent step visualisation**: live вЂњThought 3 sвЂќ reasoning timer, a collapsible summary of tool calls and expandable file-edit cards with `+N в€’M` line diffs
+- **Temperature mode**: slider 0.0–2.0 with Precise (0.1), Balanced (0.7), Creative (1.0) and provider default presets; saved per chat, copied from assistant presets, clamped to 1.0 for Anthropic, with a reasoning-model hint
+- **Agent step visualisation**: live “Thought 3 s” reasoning timer, a collapsible summary of tool calls and expandable file-edit cards with `+N −M` line diffs
 - **Assistant presets**: reusable system prompts bundled with a model, temperature, reasoning effort, tool switches and a knowledge base
 - **Prompt library**: reusable prompt templates insertable with `/prompts` or the composer book button
 - File attachments: images (multimodal), audio (for models that accept audio input), text/code files and documents (PDF, DOCX, ODT, XLSX, PPTX, EPUB, RTF) with text extraction and page/character metadata
@@ -98,7 +98,7 @@ Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 - Custom theme editor with Simple (preset + accent) and Full (all colour tokens) modes
 - **Interface schemes** independent of the colour theme: Flat, Aero (Windows 7-style glass with configurable blur and tint), iOS 6, and two hybrids mixing Aero chrome with iOS controls or vice versa
 - Resizable sidebar and Context panel; the sidebar can be collapsed with one button
-- UI scale 90вЂ“150%
+- UI scale 90–150%
 - Languages: system language, English (UK), English (US), Russian, German, Ukrainian, Belarusian
 
 ### Privacy and storage
@@ -110,7 +110,7 @@ Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 ## Requirements
 
 - Node.js 20+
-- Rust (stable) вЂ” https://rustup.rs
+- Rust (stable) — https://rustup.rs
 - Visual Studio Build Tools with the C++ workload
 - WebView2 Runtime (preinstalled on Windows 10/11)
 - Optional: WSL + Ubuntu for the Linux workspace sandbox
@@ -135,8 +135,8 @@ The NSIS installer is written to `src-tauri/target/release/bundle/nsis/`.
 | API format | Base URL | Key |
 | --- | --- | --- |
 | OpenAI-compatible | provider-specific, e.g. `https://api.openai.com/v1` | provider key or empty for local runtimes |
-| Anthropic | `https://api.anthropic.com/v1` | `sk-ant-вЂ¦` |
-| Google Gemini (AI Studio) | `https://generativelanguage.googleapis.com/v1beta` | `AIzaвЂ¦` |
+| Anthropic | `https://api.anthropic.com/v1` | `sk-ant-…` |
+| Google Gemini (AI Studio) | `https://generativelanguage.googleapis.com/v1beta` | `AIza…` |
 | Google Vertex AI | derived from project and location | service account JSON key |
 
 For local models:
@@ -146,14 +146,14 @@ For local models:
 | Ollama | `http://localhost:11434/v1` | leave empty |
 | LM Studio | `http://localhost:1234/v1` | leave empty |
 
-After saving a provider, open **Settings в†’ Models в†’ Fetch models**, enable the models you want, then select the provider and model in the chat header.
+After saving a provider, open **Settings → Models → Fetch models**, enable the models you want, then select the provider and model in the chat header.
 
 ## ProxyAPI
 
 Use base URL `https://api.proxyapi.ru/v1` and a ProxyAPI key. Model ids look like
 `openai/gpt-5.4-mini` or `deepseek/deepseek-v4.1-flash-1017`.
 
-In **Settings в†’ Models** press *Fetch models* to import the catalog
+In **Settings → Models** press *Fetch models* to import the catalog
 (the same list as proxyapi.ru/models/browse). Modalities, context/output limits,
 prices and categories are applied automatically. You can also add any model manually.
 
@@ -180,7 +180,7 @@ prices and categories are applied automatically. You can also add any model manu
 | **0.1.16** | Tabbed right dock, embedded Edge WebView2 browser, dock terminal, quick-action shortcuts |
 | **0.2.0** | Windows GUI control with approvals; 0.2.0 checklist closed |
 | **0.2.1** | Agent Workspace: Files/Checkpoints/Git/Plan/Problems tabs, patch engine, LSP, ConPTY terminal, UI refinements, tool execution modes, Aero glass, tray, folder drag & drop |
-| **0.2.2** | Android build (universal APK/AAB), Android SDK 25+ вЂ” planned |
+| **0.2.2** | Android build (universal APK/AAB), Android SDK 25+ — planned |
 
 ### Shipped in 0.1.12 - 0.1.15
 
@@ -196,22 +196,22 @@ prices and categories are applied automatically. You can also add any model manu
 - Dock terminal and file viewer; quick actions `Ctrl+Alt+R/B/T/P`.
 - Windows GUI control tools (`gui_list_windows`, `gui_focus_window`, `gui_window`, `gui_screenshot`, `gui_mouse`, `gui_type`, `gui_key`), off by default and approval-gated.
 
-**0.2.0 checklist:** browser, URL fetch, GUI control, host files, host code execution, cross-chat memory, tasks, studios, graceful degradation вЂ” all complete.
+**0.2.0 checklist:** browser, URL fetch, GUI control, host files, host code execution, cross-chat memory, tasks, studios, graceful degradation — all complete.
 
 ### Shipped in 0.2.1
 
 **UI**
-- Header: title + read-only Dialog/Agent badge; provider selector and model picker to the left of the dock buttons; Context в†’ Messages в†’ dock toggle at the right edge.
+- Header: title + read-only Dialog/Agent badge; provider selector and model picker to the left of the dock buttons; Context → Messages → dock toggle at the right edge.
 - Assistant preset, mode switch, memory and knowledge selector removed from the header; composer footer holds reasoning on the left and brain + wrench on the right.
-- New chat settings modal from the sidebar chat **в‹®**: mode, preset, reasoning, temperature, chat tools, knowledge base, folder and tags. These controls remain duplicated in the context panel and composer where applicable.
-- Default provider in Settings в†’ Models applies to new chats only; existing chats keep their provider.
+- New chat settings modal from the sidebar chat **⋮**: mode, preset, reasoning, temperature, chat tools, knowledge base, folder and tags. These controls remain duplicated in the context panel and composer where applicable.
+- Default provider in Settings → Models applies to new chats only; existing chats keep their provider.
 - Dock resize with visible handle and double-click reset; middle-click closes tabs; dedicated dock toggle; model picker no longer shows an inner logo.
 
 **Agent Workspace**
 - **Files** tab: project root per chat or globally, file tree, name/content search, open files in the dock.
 - Agent tools `workspace_list_files`, `workspace_search`, `workspace_read_file` and `host_apply_patch`; the latter supports unified diffs, whitespace-tolerant fuzzy matching, multiple files, dry-run preview, atomic apply and rollback. Unit tests pass.
 - **Checkpoints** tab: automatic snapshots before patches, whole-checkpoint or single-file restore, bounded to 50 checkpoints / 200 MB.
-- **Git** tab: status, stage/unstage, commit, restore file; branch list/checkout API exists but no branch-switch UI yet.
+- **Git** tab: status, stage/unstage, commit, restore file; branch switching, stage-all and the inline diff viewer arrived in 0.2.1.4.
 - **Plan** tab and `plan_update` tool for per-chat todos; verification command per chat with `verify_run`.
 - **Problems** tab: verification-output parsing with click-to-open file, later extended with LSP diagnostics.
 - **Terminal**: interactive ConPTY PowerShell (portable-pty), resize and restart; PTY unit test passes.
@@ -224,17 +224,40 @@ prices and categories are applied automatically. You can also add any model manu
 
 ### Shipped in 0.2.1.2
 
-- Tool execution mode selector in Settings в†’ Tools:
+- Tool execution mode selector in Settings → Tools:
   - **Classic**: original single-request loop, 45 s stream-idle timeout, 300 s per-tool timeout.
   - **Stepwise**: 12 s stream-idle timeout, 90 s per-tool timeout, Stop checked before every tool.
-- SSE stream idle timeout for OpenAI, Anthropic and Gemini adapters prevents an endless вЂњthinkingвЂќ state after tool calls.
+- SSE stream idle timeout for OpenAI, Anthropic and Gemini adapters prevents an endless “thinking” state after tool calls.
 
 ### Shipped in 0.2.1.3 / RC2
 
-- **OpenCode-Variant (Experimental)**: a third tool mode for OpenAI-compatible providers. One explicit request per step, conversation rebuilt from a checkpoint (`opencode.steps.<requestId>`), tool states persisted to `messages.steps_json` with `running в†’ completed/denied`, 12 s idle and 90 s per-tool timeouts. Not full OpenCode parity: no Anthropic/Gemini path, no parallel tool fibers, no auto-resume after restart, no durable permission model.
-- **Aero glass**: Windows 7-style blurred, translucent chrome with configurable blur radius and tint in Settings в†’ General.
+- **OpenCode-Variant (Experimental)**: a third tool mode for OpenAI-compatible providers. One explicit request per step, conversation rebuilt from a checkpoint (`opencode.steps.<requestId>`), tool states persisted to `messages.steps_json` with `running → completed/denied`, 12 s idle and 90 s per-tool timeouts. Resume after restart and chat/project permissions arrived in 0.2.1.4; it still has no Anthropic/Gemini path and no parallel tool fibers.
+- **Aero glass**: Windows 7-style blurred, translucent chrome with configurable blur radius and tint in Settings → General.
 - **Minimize to tray**: closing hides the window to the tray; Show/Hide/Quit menu and left-click toggle; background tasks continue.
 - **Drag & drop chats into folders**, and drop onto the unfiled area to unfile.
+
+### Shipped in 0.2.1.6
+
+- **Editing attachments**: the inline editor now shows the message's attachments as removable chips and has its own attach button, so an image (or document or audio clip) can be dropped from a message before re-sending it. A message that is only an attachment can be edited too.
+- **Attachment size warning**: the 500,000-character hint counts text characters only; images and audio are carried as base64 and no longer trip it after a couple of photos.
+- **Anthropic and Gemini always answer**: when the tool rounds run out, both adapters make one last request without tools instead of leaving an empty reply (the OpenAI-compatible and OpenCode paths already did this in 0.2.1.5).
+- **Dialog file helpers**: `read_text_file` and `write_text_file` reject relative, UNC/device and `..` paths and NTFS alternate data streams; writes are limited to JSON, Markdown and plain text.
+- **Docs**: README and AGENTS now list 0.2.1.5 and 0.2.1.6 consistently, including the Git branch UI and OpenCode resume that shipped in 0.2.1.4.
+
+### Shipped in 0.2.1.5
+
+- **Agent turns always end with an answer**: the loop keeps the last non-empty text from any round, and when the step limit is reached it sends one final request with tools disabled instead of saving an empty reply. A saved reply with no text now shows "(no text reply)" instead of an endless typing indicator, and a cancelled turn that produced nothing is no longer written to the database at all.
+- **Tool-call boundary fixes**: `arguments` are normalised to a valid JSON object before replay (empty or truncated JSON used to make the next request fail with HTTP 400), nameless calls are dropped, and the OpenCode mode falls back to a generated id.
+- **Providers**: Anthropic no longer sends `temperature` together with extended thinking, and thinking blocks are replayed with their signature during tool use. Reasoning-off is only sent to hosts that understand it, and Gemini retries without `thinkingConfig` when a model rejects it.
+- **Streaming**: a separate HTTP client without a total timeout keeps long runs alive; the request itself now fails after 120 s instead of hanging silently.
+- **Tool output budget**: results are capped relative to the model's context window (about 15%), so an 8k local model is no longer flooded by a 4 MB file read or an unbounded test log.
+- **Data safety**: conversation import uses a transaction guard, database restores stage the swap instead of deleting first, backups are written to a temporary file, checkpoint ids and manifest paths are validated, junctions are no longer walked, and `host_write_file` re-checks an existing symlink.
+- **Robustness**: a panic inside a request now surfaces as an error event instead of a silent spinner, cancelled chats no longer deny approvals belonging to other chats, a stale `parent_id` cannot orphan a conversation, child processes are killed on timeout, and imports ignore self-referencing parents.
+- **MCP**: ids are matched as numbers or strings, server-to-client requests no longer hijack pending calls, batch responses and `nextCursor` pagination work, binary content is summarised instead of inlined, the SSE stream is no longer killed by a request timeout, and MCP tools always require approval in "dangerous only" mode.
+- **Scheduled tasks**: a schedule that cannot compute a next run is rejected instead of firing every 30 seconds, overlapping runs are skipped, and the DST gap no longer produces an invalid time.
+- **Documents and knowledge**: XLSX is checked for zip bombs like the other formats, and knowledge indexing is transactional.
+- **UI fixes**: chat settings no longer edit the wrong conversation, queued messages are drained after errors, stale message reloads cannot overwrite a fresh reply, the embedded browser respects the UI scale, the Problems tab reads the real LSP state, PTY sessions close with their tab, and verification shows a "Running verification�" phase.
+- **Step limit**: raised from 12 to 40 and configurable through `tools.maxSteps`.
 
 ### Shipped in 0.2.1.4
 

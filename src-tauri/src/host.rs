@@ -123,8 +123,11 @@ pub fn save(
 }
 
 fn within(path: &Path, root: &Path) -> bool {
-    let path = path.to_string_lossy().to_lowercase();
-    let root = root.to_string_lossy().to_lowercase();
+    // Both sides are canonicalised in the normal path, but a folder that
+    // cannot be canonicalised (offline drive) falls back to its raw form.
+    // Compare without the Windows verbatim prefix so those still match.
+    let path = display_path(&path.to_string_lossy()).to_lowercase();
+    let root = display_path(&root.to_string_lossy()).to_lowercase();
     let root = root.trim_end_matches(['\\', '/']);
     path == root
         || path.starts_with(&format!("{root}\\"))
@@ -184,7 +187,17 @@ fn resolve_for_write(raw: &str, settings: &HostSettings) -> Result<PathBuf, Stri
     let canonical_parent = std::fs::canonicalize(parent)
         .map_err(|e| format!("directory '{}' does not exist: {e}", parent.display()))?;
     ensure_allowed(&canonical_parent, settings)?;
-    Ok(canonical_parent.join(name))
+    let target = canonical_parent.join(name);
+    // If the target already exists it may be a symlink/hardlink pointing
+    // outside the allow-list: writes would follow it. Validate the resolved
+    // target as well.
+    if target.exists() {
+        let resolved = std::fs::canonicalize(&target)
+            .map_err(|e| format!("cannot access '{}': {e}", target.display()))?;
+        ensure_allowed(&resolved, settings)?;
+        return Ok(resolved);
+    }
+    Ok(target)
 }
 
 fn truncate(text: String) -> String {
@@ -374,7 +387,8 @@ pub async fn run(
     .current_dir(&dir)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 

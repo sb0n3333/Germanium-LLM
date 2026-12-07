@@ -37,9 +37,15 @@ fn parse_url(url: &str) -> Result<Url, String> {
     } else {
         format!("https://{trimmed}")
     };
-    candidate
+    let parsed = candidate
         .parse::<Url>()
-        .map_err(|e| format!("invalid URL: {e}"))
+        .map_err(|e| format!("invalid URL: {e}"))?;
+    // Only the same schemes the navigation handler allows: the initial load
+    // must not be able to open file:// or a privileged page.
+    match parsed.scheme() {
+        "http" | "https" | "about" => Ok(parsed),
+        other => Err(format!("unsupported URL scheme: {other}")),
+    }
 }
 
 fn profile_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {

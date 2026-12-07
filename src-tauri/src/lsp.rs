@@ -16,6 +16,9 @@ use tauri::State;
 
 use crate::db;
 use crate::state::AppState;
+
+/// Upper bound for a single JSON-RPC message from a language server.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 use crate::workspace;
 
 #[derive(Serialize, Clone)]
@@ -63,6 +66,10 @@ fn read_msg<R: BufRead>(reader: &mut R) -> Result<Value, String> {
         if let Some(value) = trimmed.strip_prefix("Content-Length:") {
             length = value.trim().parse().unwrap_or(0);
         }
+    }
+    // A bogus header must not make us allocate an arbitrary buffer.
+    if length == 0 || length > MAX_MESSAGE_BYTES {
+        return Err(format!("invalid LSP message length: {length}"));
     }
     let mut buffer = vec![0u8; length];
     reader.read_exact(&mut buffer).map_err(|e| e.to_string())?;

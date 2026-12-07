@@ -839,3 +839,24 @@ button {
     outline: 2px solid var(--accent);
   }
 }
+
+/* Smooth word-by-word streaming animation */
+@keyframes word-reveal {
+  from {
+    opacity: 0.45;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.stream-live .md > *:last-child {
+  animation: word-reveal 0.2s ease-out;
+}
+.cursor-blink::after {
+  content: "●";
+  font-size: 0.72em;
+  margin-left: 4px;
+  vertical-align: baseline;
+  animation: blink 0.85s ease-in-out infinite;
+  color: var(--accent);
+}

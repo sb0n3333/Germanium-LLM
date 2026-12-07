@@ -275,13 +275,14 @@ pub fn import_conversation(
 }
 
 fn import_payload(conn: &Connection, parsed: ConversationExport) -> Result<String, String> {
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .map_err(|e| e.to_string())?;
+    // A transaction guard rolls back on drop, so a failed COMMIT can never
+    // leave the single shared connection stuck inside an open transaction.
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let result = (|| -> Result<String, String> {
         let conversation_id = uuid::Uuid::new_v4().to_string();
         let created = parsed.conversation.created_at.max(1);
         let updated = parsed.conversation.updated_at.max(created);
-        conn.execute(
+        tx.execute(
             "INSERT INTO conversations
                 (id, title, provider_id, model, mode, custom_prompt, reasoning_effort,
                  temperature, tool_state_json, knowledge_base_id, pinned, created_at, updated_at)
@@ -321,11 +322,14 @@ fn import_payload(conn: &Connection, parsed: ConversationExport) -> Result<Strin
             let parent = message
                 .parent_id
                 .as_ref()
+                // A node that points at itself must not become a cycle: every
+                // tree walk would spin forever while holding the DB mutex.
+                .filter(|old| old.as_str() != message.id)
                 .and_then(|old| id_map.get(old))
                 .cloned();
             let attachments =
                 serde_json::to_string(&message.attachments).unwrap_or_else(|_| "[]".to_string());
-            conn.execute(
+            tx.execute(
                 "INSERT INTO messages
                     (id, conversation_id, parent_id, role, content, thinking, attachments_json,
                      input_tokens, output_tokens, duration_ms, ttft_ms, model, provider_id, created_at)
@@ -351,7 +355,7 @@ fn import_payload(conn: &Connection, parsed: ConversationExport) -> Result<Strin
             leaf = Some(new_id);
         }
 
-        conn.execute(
+        tx.execute(
             "UPDATE conversations SET active_leaf_id = ?1 WHERE id = ?2",
             params![leaf, conversation_id],
         )
@@ -359,16 +363,9 @@ fn import_payload(conn: &Connection, parsed: ConversationExport) -> Result<Strin
         Ok(conversation_id)
     })();
 
-    match result {
-        Ok(id) => {
-            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-            Ok(id)
-        }
-        Err(error) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(error)
-        }
-    }
+    let imported_id = result?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(imported_id)
 }
 
 fn quote_path(path: &Path) -> Result<String, String> {
@@ -394,13 +391,24 @@ pub fn backup_database(
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
+    // Build the snapshot next to the target and only replace the old backup
+    // once the new file is complete; deleting first loses the only good copy
+    // if VACUUM INTO fails.
+    let temp = target.with_extension("partial");
+    if temp.exists() {
+        std::fs::remove_file(&temp).map_err(|e| e.to_string())?;
+    }
+    let quoted = quote_path(&temp)?;
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    if let Err(error) = conn.execute_batch(&format!("VACUUM INTO '{quoted}'")) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("backup failed: {error}"));
+    }
+    drop(conn);
     if target.exists() {
         std::fs::remove_file(&target).map_err(|e| e.to_string())?;
     }
-    let quoted = quote_path(&target)?;
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    conn.execute_batch(&format!("VACUUM INTO '{quoted}'"))
-        .map_err(|e| format!("backup failed: {e}"))?;
+    std::fs::rename(&temp, &target).map_err(|e| e.to_string())?;
     Ok(target.to_string_lossy().to_string())
 }
 
@@ -455,10 +463,54 @@ pub fn restart_app(app: AppHandle) {
     app.restart();
 }
 
+/// Shared validation for the dialog-driven text file helpers. These commands
+/// take a path straight from the webview, so they reject anything that is not
+/// a plain absolute local file path, and never write outside text formats.
+fn safe_text_path(path: &str, writing: bool) -> Result<PathBuf, String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("no file selected".to_string());
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err("network and device paths are not supported".to_string());
+    }
+    let candidate = PathBuf::from(raw);
+    if !candidate.is_absolute() {
+        return Err("expected an absolute path".to_string());
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("path escapes are not allowed".to_string());
+    }
+    let name = candidate
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("no file selected".to_string());
+    }
+    // NTFS alternate data streams would let a write hide inside another file.
+    if name.contains(':') {
+        return Err("alternate data streams are not supported".to_string());
+    }
+    if writing {
+        let extension = candidate
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !matches!(extension.as_str(), "json" | "md" | "markdown" | "txt") {
+            return Err("only JSON, Markdown or plain text files can be written".to_string());
+        }
+    }
+    Ok(candidate)
+}
+
 /// Read a text file picked in a native dialog (used for JSON import).
 #[tauri::command]
 pub fn read_text_file(path: String) -> Result<String, String> {
-    let path = PathBuf::from(path.trim());
+    let path = safe_text_path(&path, false)?;
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a file".to_string());
@@ -472,10 +524,7 @@ pub fn read_text_file(path: String) -> Result<String, String> {
 /// Write text to a path picked in a native save dialog.
 #[tauri::command]
 pub fn write_text_file(path: String, contents: String) -> Result<(), String> {
-    let path = PathBuf::from(path.trim());
-    if path.as_os_str().is_empty() {
-        return Err("no file selected".to_string());
-    }
+    let path = safe_text_path(&path, true)?;
     std::fs::write(&path, contents).map_err(|e| format!("cannot write file: {e}"))
 }
 
@@ -487,6 +536,20 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         db::init(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn text_file_paths_are_validated() {
+        assert!(safe_text_path("", false).is_err());
+        assert!(safe_text_path("relative.json", false).is_err());
+        assert!(safe_text_path(r"\\server\share\a.json", false).is_err());
+        assert!(safe_text_path(r"C:\tmp\..\a.json", false).is_err());
+        assert!(safe_text_path(r"C:\tmp\a.json:stream", false).is_err());
+        assert!(safe_text_path(r"C:\tmp\a.exe", true).is_err());
+        assert!(safe_text_path(r"C:\tmp\a.json", true).is_ok());
+        assert!(safe_text_path(r"C:\tmp\notes.md", true).is_ok());
+        // Reads keep any extension: the dock file viewer opens project files.
+        assert!(safe_text_path(r"C:\tmp\main.rs", false).is_ok());
     }
 
     fn seed_conversation(conn: &Connection) {

@@ -55,6 +55,58 @@ import {
 import { Button, cx, IconButton, Select, Textarea } from "./ui";
 import { VendorLogo } from "./VendorLogo";
 
+function useSmoothWords(target: string, active: boolean): string {
+  const [shown, setShown] = useState(target);
+  const shownRef = useRef(target);
+  const lastTickRef = useRef(0);
+
+  useEffect(() => {
+    if (!active) {
+      shownRef.current = target;
+      setShown(target);
+      return;
+    }
+    if (target.length < shownRef.current.length) {
+      shownRef.current = target;
+      setShown(target);
+      return;
+    }
+
+    let raf = 0;
+    const step = (now: number) => {
+      const cur = shownRef.current;
+      if (cur.length < target.length) {
+        const remaining = target.length - cur.length;
+        // Если накопилось много текста — ускоряемся, иначе печатаем плавно по одному слову каждые ~28 мс
+        const interval = remaining > 180 ? 12 : 28;
+        if (now - lastTickRef.current >= interval) {
+          lastTickRef.current = now;
+          let nextIdx = cur.length + 1;
+          if (remaining > 250) {
+            nextIdx = cur.length + Math.ceil(remaining / 10);
+          } else {
+            // Ищем конец следующего слова (пробел или перенос строки)
+            while (nextIdx < target.length && !/\s/.test(target[nextIdx])) {
+              nextIdx++;
+            }
+            while (nextIdx < target.length && /\s/.test(target[nextIdx])) {
+              nextIdx++;
+            }
+          }
+          const next = target.slice(0, nextIdx);
+          shownRef.current = next;
+          setShown(next);
+        }
+        raf = window.requestAnimationFrame(step);
+      }
+    };
+    raf = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(raf);
+  }, [target, active]);
+
+  return active ? shown : target;
+}
+
 const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high"] as const;
 
 export function ChatView() {
@@ -368,6 +420,7 @@ export function ChatView() {
               steps={streaming?.steps ?? []}
               reasoningMs={streaming?.reasoningMs ?? null}
               reasoningStartedAt={streaming?.reasoningStartedAt ?? null}
+              phase={streaming?.phase ?? null}
             />
           )}
         </div>
@@ -1307,6 +1360,7 @@ function Bubble({
   steps,
   reasoningMs,
   reasoningStartedAt,
+  phase = null,
 }: {
   message?: Message;
   role?: "user" | "assistant" | "system";
@@ -1318,6 +1372,7 @@ function Bubble({
   steps?: ToolStep[];
   reasoningMs?: number | null;
   reasoningStartedAt?: number | null;
+  phase?: string | null;
 }) {
   const { t } = useI18n();
   const profile = useStore((s) => s.profile);
@@ -1328,14 +1383,19 @@ function Bubble({
   );
   const startEditing = useStore((s) => s.startEditing);
   const setEditDraft = useStore((s) => s.setEditDraft);
+  const setEditAttachments = useStore((s) => s.setEditAttachments);
+  const editAttachments = useStore((s) =>
+    message ? s.editAttachments[message.id] : undefined,
+  );
   const cancelEditing = useStore((s) => s.cancelEditing);
   const sendEditedMessage = useStore((s) => s.sendEditedMessage);
   const switchBranch = useStore((s) => s.switchBranch);
   const [copied, setCopied] = useState(false);
   const [editAction, setEditAction] = useState<"branch" | "fork">("branch");
+  const editFileRef = useRef<HTMLInputElement>(null);
 
   const actualRole = message?.role ?? role ?? "assistant";
-  const actualContent = message?.content ?? content ?? "";
+  const rawContent = message?.content ?? content ?? ""; const actualContent = useSmoothWords(rawContent, streaming);
   const actualThinking = message?.thinking ?? thinking ?? null;
   const actualAttachments = message?.attachments ?? attachments ?? [];
   const actualSteps = steps ?? message?.steps ?? [];
@@ -1343,10 +1403,10 @@ function Bubble({
     reasoningMs !== undefined ? reasoningMs : message?.reasoningMs ?? null;
 
   const isUser = actualRole === "user";
-  if (actualRole === "system") return null;
 
   const isEditing = Boolean(message && isUser && editingId === message.id);
   const editText = draft ?? message?.content ?? "";
+  const editFiles = editAttachments ?? [];
   const canEdit = Boolean(message && isUser && !activeStream);
 
   // The custom context menu opens the inline editor for the right user message.
@@ -1361,9 +1421,13 @@ function Bubble({
     return () => window.removeEventListener("germanium:edit-message", onEdit);
   }, [message, canEdit, startEditing]);
 
+  // Keep the early return after every hook so the hook order stays stable.
+  if (actualRole === "system") return null;
+
   const commitEdit = () => {
-    if (!message || !editText.trim() || activeStream) return;
-    void sendEditedMessage(message.id, editText, editAction);
+    if (!message || (!editText.trim() && editFiles.length === 0) || activeStream)
+      return;
+    void sendEditedMessage(message.id, editText, editAction, editFiles);
   };
 
   const displayName = profile.name.trim() || t("chat.you");
@@ -1462,7 +1526,7 @@ function Bubble({
               : ""
           }
         >
-        {actualAttachments.length > 0 && (
+        {!isEditing && actualAttachments.length > 0 && (
           <div className={cx("mb-2 flex flex-wrap gap-2", isUser && "justify-end")}>
             {actualAttachments.map((a, i) =>
               a.kind === "image" ? (
@@ -1533,6 +1597,16 @@ function Bubble({
 
         {isEditing ? (
           <div>
+            <AttachmentChips
+              items={editFiles}
+              onRemove={(i) =>
+                message &&
+                setEditAttachments(
+                  message.id,
+                  editFiles.filter((_, j) => j !== i),
+                )
+              }
+            />
             <textarea
               autoFocus
               value={editText}
@@ -1549,30 +1623,60 @@ function Bubble({
               rows={Math.min(10, Math.max(2, editText.split("\n").length))}
               className="w-full resize-none bg-transparent text-[14px] leading-[1.6] text-[var(--text)] outline-none"
             />
-            <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
-              <Select
-                value={editAction}
-                onChange={(e) =>
-                  setEditAction(e.target.value as "branch" | "fork")
-                }
-                autoWidth
-                className="h-7 text-[12px]"
-                title={t("chat.editActionHint")}
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <input
+                ref={editFileRef}
+                type="file"
+                multiple
+                className="hidden"
+                accept={ATTACHMENT_ACCEPT}
+                onChange={async (e) => {
+                  const files = e.target.files;
+                  e.target.value = "";
+                  if (!message || !files || files.length === 0) return;
+                  const read = await readAttachments(files);
+                  if (read.length === 0) return;
+                  const current =
+                    useStore.getState().editAttachments[message.id] ?? [];
+                  setEditAttachments(message.id, [...current, ...read]);
+                }}
+              />
+              <button
+                onClick={() => editFileRef.current?.click()}
+                title={t("chat.attach")}
+                className="flex items-center gap-1 text-[11.5px] text-[var(--text-faint)] hover:text-[var(--text)]"
               >
-                <option value="branch">{t("chat.editBranch")}</option>
-                <option value="fork">{t("chat.editFork")}</option>
-              </Select>
-              <Button size="sm" onClick={cancelEditing}>
-                {t("chat.editCancel")}
-              </Button>
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={commitEdit}
-                disabled={!editText.trim() || Boolean(activeStream)}
-              >
-                {t("chat.editSend")}
-              </Button>
+                <Paperclip size={13} />
+                {t("chat.attach")}
+              </button>
+              <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+                <Select
+                  value={editAction}
+                  onChange={(e) =>
+                    setEditAction(e.target.value as "branch" | "fork")
+                  }
+                  autoWidth
+                  className="h-7 text-[12px]"
+                  title={t("chat.editActionHint")}
+                >
+                  <option value="branch">{t("chat.editBranch")}</option>
+                  <option value="fork">{t("chat.editFork")}</option>
+                </Select>
+                <Button size="sm" onClick={cancelEditing}>
+                  {t("chat.editCancel")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={commitEdit}
+                  disabled={
+                    (!editText.trim() && editFiles.length === 0) ||
+                    Boolean(activeStream)
+                  }
+                >
+                  {t("chat.editSend")}
+                </Button>
+              </div>
             </div>
           </div>
         ) : isUser ? (
@@ -1580,9 +1684,25 @@ function Bubble({
             {actualContent}
           </div>
         ) : actualContent ? (
-          <Markdown content={actualContent} />
+          <div className={streaming ? "stream-live" : ""}><Markdown content={actualContent} /></div>
+        ) : streaming ? (
+          phase ? (
+            <span className="flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
+              {t(`chat.phase.${phase}`) === `chat.phase.${phase}`
+                ? phase
+                : t(`chat.phase.${phase}`)}
+            </span>
+          ) : (
+            <TypingDots />
+          )
         ) : (
-          <TypingDots />
+          // A persisted message can legitimately have no text (a cancelled turn
+          // or a reply that only used tools). Never show a typing indicator for
+          // it: it would spin forever, including after a restart.
+          <span className="text-[12px] text-[var(--text-faint)]">
+            {t("chat.emptyReply")}
+          </span>
         )}
 
         {streaming && actualContent && (
@@ -1789,6 +1909,97 @@ function documentWarnings(
     })
     .filter(Boolean)
     .join(" ");
+}
+
+const ATTACHMENT_ACCEPT =
+  "image/*,audio/*,text/*,.md,.markdown,.json,.csv,.log,.yml,.yaml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.cpp,.h,.sh,.ps1,.pdf,.docx,.odt,.xlsx,.xlsm,.pptx,.epub,.rtf";
+
+const ATTACHMENT_TEXT_LIMIT = 500_000;
+
+// Text characters across the attachments. Images and audio are carried as
+// base64 data URLs, so counting their raw length would make a few photos look
+// like half a million characters of prompt.
+function attachmentTextChars(items: Attachment[]): number {
+  return items.reduce(
+    (sum, item) =>
+      sum + (item.kind === "text" ? item.chars ?? item.data.length : 0),
+    0,
+  );
+}
+
+function AttachmentChips({
+  items,
+  onRemove,
+  showLimit = true,
+}: {
+  items: Attachment[];
+  onRemove?: (index: number) => void;
+  showLimit?: boolean;
+}) {
+  const { t } = useI18n();
+  if (items.length === 0) return null;
+  return (
+    <>
+      <div className="mb-2 flex flex-wrap gap-2">
+        {items.map((a, i) => (
+          <span
+            key={`${a.name}-${i}`}
+            title={
+              a.error ? a.error : documentWarnings(a.warnings, t) || a.name
+            }
+            className={cx(
+              "flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px]",
+              a.error
+                ? "border-[var(--danger)]/50 text-[var(--danger)]"
+                : "border-[var(--border)] text-[var(--text-muted)]",
+            )}
+          >
+            {a.kind === "image" ? (
+              <img
+                src={a.data}
+                alt={a.name}
+                className="h-5 w-5 rounded object-cover"
+              />
+            ) : a.kind === "audio" ? (
+              <FileAudio size={13} />
+            ) : (
+              <FileText size={13} />
+            )}
+            {a.format && (
+              <span className="rounded bg-[var(--bg-elev)] px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[var(--text-faint)]">
+                {a.format}
+              </span>
+            )}
+            <span className="max-w-[160px] truncate">{a.name}</span>
+            {a.kind === "text" && a.error ? (
+              <span className="whitespace-nowrap text-[10px]">
+                {t("documents.failed")}
+              </span>
+            ) : a.kind === "text" && a.chars ? (
+              <span className="whitespace-nowrap text-[10px] text-[var(--text-faint)]">
+                {a.chars.toLocaleString()}
+                {a.pages ? ` · ${a.pages} ${t("documents.pagesShort")}` : ""}
+              </span>
+            ) : null}
+            {onRemove ? (
+              <button
+                onClick={() => onRemove(i)}
+                title={t("chat.removeAttachment")}
+                className="text-[var(--text-faint)] hover:text-[var(--danger)]"
+              >
+                <X size={12} />
+              </button>
+            ) : null}
+          </span>
+        ))}
+      </div>
+      {showLimit && attachmentTextChars(items) > ATTACHMENT_TEXT_LIMIT ? (
+        <p className="mb-2 text-[11px] text-amber-500">
+          {t("documents.messageLimit")}
+        </p>
+      ) : null}
+    </>
+  );
 }
 
 type SlashCommand = "compact" | "clear" | "agent" | "dialog" | "remember" | "prompts";
@@ -2042,71 +2253,12 @@ function Composer({
           </div>
         )}
 
-        {attachments.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-2">
-            {attachments.map((a, i) => (
-              <span
-                key={i}
-                title={
-                  a.error
-                    ? a.error
-                    : documentWarnings(a.warnings, t) || a.name
-                }
-                className={cx(
-                  "flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px]",
-                  a.error
-                    ? "border-[var(--danger)]/50 text-[var(--danger)]"
-                    : "border-[var(--border)] text-[var(--text-muted)]",
-                )}
-              >
-                {a.kind === "image" ? (
-                  <img
-                    src={a.data}
-                    alt={a.name}
-                    className="h-5 w-5 rounded object-cover"
-                  />
-                ) : a.kind === "audio" ? (
-                  <FileAudio size={13} />
-                ) : (
-                  <FileText size={13} />
-                )}
-                {a.format && (
-                  <span className="rounded bg-[var(--bg-elev)] px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[var(--text-faint)]">
-                    {a.format}
-                  </span>
-                )}
-                <span className="max-w-[160px] truncate">{a.name}</span>
-                {a.kind === "text" && a.error ? (
-                  <span className="whitespace-nowrap text-[10px]">
-                    {t("documents.failed")}
-                  </span>
-                ) : a.kind === "text" && a.chars ? (
-                  <span className="whitespace-nowrap text-[10px] text-[var(--text-faint)]">
-                    {a.chars.toLocaleString()}
-                    {a.pages ? ` · ${a.pages} ${t("documents.pagesShort")}` : ""}
-                  </span>
-                ) : null}
-                <button
-                  onClick={() =>
-                    setAttachments((prev) => prev.filter((_, j) => j !== i))
-                  }
-                  className="text-[var(--text-faint)] hover:text-[var(--danger)]"
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-
-        {attachments.reduce(
-          (sum, item) => sum + (item.chars ?? item.data.length),
-          0,
-        ) > 500_000 && (
-          <p className="mb-2 text-[11px] text-amber-500">
-            {t("documents.messageLimit")}
-          </p>
-        )}
+        <AttachmentChips
+          items={attachments}
+          onRemove={(i) =>
+            setAttachments((prev) => prev.filter((_, j) => j !== i))
+          }
+        />
 
         <div className="surface-raised flex flex-col gap-1 rounded-2xl bg-[var(--bg-elev)] p-2 pl-1.5 transition-colors focus-within:border-[var(--border-strong)]">
           <div className="flex items-end gap-2">

@@ -14,6 +14,9 @@ pub const MAX_TAGS: usize = 20;
 pub const MAX_PROMPT_ITEMS: usize = 40;
 pub const MAX_PROMPT_CHARS: usize = 4000;
 
+/// Upper bound on memories inspected by a single search call.
+const MEMORY_SCAN_LIMIT: usize = 2000;
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Memory {
@@ -74,9 +77,21 @@ pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Memory>> {
     rows.collect()
 }
 
+/// Same ordering as `list`, but bounded so a large memory table cannot be
+/// loaded in full for every prompt or search.
+fn list_limited(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Memory>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT} ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT ?1"
+    ))?;
+    let rows = stmt.query_map(params![limit as i64], row_to_memory)?;
+    rows.collect()
+}
+
 pub fn search(conn: &Connection, query: &str, limit: usize) -> rusqlite::Result<Vec<Memory>> {
     let needle = query.trim().to_lowercase();
-    let all = list(conn)?;
+    // `lower()` in SQLite is ASCII-only, so the case-insensitive match stays in
+    // Rust; the scan is bounded instead of loading the whole table.
+    let all = list_limited(conn, MEMORY_SCAN_LIMIT)?;
     if needle.is_empty() {
         return Ok(all.into_iter().take(limit).collect());
     }
@@ -190,7 +205,7 @@ pub fn clear(conn: &Connection) -> Result<(), String> {
 
 /// System-prompt section with pinned and recent memories, capped in size.
 pub fn prompt_section(conn: &Connection) -> Option<String> {
-    let memories = list(conn).ok()?;
+    let memories = list_limited(conn, MAX_PROMPT_ITEMS).ok()?;
     if memories.is_empty() {
         return None;
     }

@@ -840,7 +840,8 @@ pub fn upsert_model(
             (id, provider_id, model_id, kind, enabled, vision, tools, reasoning, category, created_at)
          VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, ?5, ?6, ?7)
          ON CONFLICT(provider_id, model_id) DO UPDATE SET
-            kind = excluded.kind,
+            -- Keep the kind the user may have set by hand; only fill the
+            -- category when the catalog provides one and it is still empty.
             category = COALESCE(category, excluded.category)",
         params![
             uuid::Uuid::new_v4().to_string(),
@@ -965,7 +966,13 @@ pub fn list_message_path(
 
     let mut chain: Vec<Message> = Vec::new();
     let mut current = active_leaf;
+    // Guard against a corrupt tree: a parent cycle must not spin forever while
+    // the global connection mutex is held.
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     while let Some(id) = current {
+        if !visited.insert(id.clone()) {
+            break;
+        }
         let Some(message) = messages.iter().find(|m| m.id == id) else {
             break;
         };
@@ -992,7 +999,12 @@ pub fn list_message_path(
 /// Follow the newest child chain down to the deepest leaf of a branch.
 fn deepest_leaf(conn: &Connection, message_id: &str) -> rusqlite::Result<Option<String>> {
     let mut current = message_id.to_string();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
+        if !visited.insert(current.clone()) {
+            // Corrupt tree with a parent cycle: stop at the last known node.
+            return Ok(Some(current));
+        }
         let next: Option<String> = conn
             .query_row(
                 "SELECT id FROM messages WHERE parent_id = ?1
@@ -1023,7 +1035,19 @@ pub fn switch_branch(
         .iter()
         .filter(|m| m.parent_id == current.parent_id && m.role == current.role)
         .collect();
-    siblings.sort_by_key(|m| (m.created_at, m.id.clone()));
+    // Sort exactly like `list_messages` (created_at, rowid) so "next branch"
+    // matches the branch index that the UI computed for the same siblings.
+    let order: std::collections::HashMap<&str, usize> = messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| (message.id.as_str(), index))
+        .collect();
+    siblings.sort_by_key(|m| {
+        (
+            m.created_at,
+            order.get(m.id.as_str()).copied().unwrap_or(usize::MAX),
+        )
+    });
     if siblings.len() < 2 {
         return list_message_path(conn, conversation_id);
     }
@@ -1398,8 +1422,17 @@ pub fn save_folder(conn: &Connection, input: &FolderInput) -> rusqlite::Result<F
         "INSERT INTO folders (id, name, color, position, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
-             name = excluded.name, color = excluded.color, position = excluded.position",
-        params![id, input.name.trim(), input.color, position, created_at],
+             name = excluded.name,
+             color = excluded.color,
+             position = CASE WHEN ?6 THEN excluded.position ELSE folders.position END",
+        params![
+            id,
+            input.name.trim(),
+            input.color,
+            position,
+            created_at,
+            input.position.is_some()
+        ],
     )?;
     conn.query_row(
         "SELECT id, name, color, position, created_at FROM folders WHERE id = ?1",
@@ -1836,4 +1869,111 @@ pub fn model_limits(
     .optional()
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        conn
+    }
+
+    fn seed_conversation(conn: &Connection) -> String {
+        let id = "conv-test".to_string();
+        conn.execute(
+            "INSERT INTO conversations
+                (id, title, tools_enabled, mode, pinned, created_at, updated_at)
+             VALUES (?1, 'test', 0, 'dialog', 0, 1, 1)",
+            params![id],
+        )
+        .unwrap();
+        id
+    }
+
+    fn insert(conn: &Connection, conversation_id: &str, parent: Option<&str>, role: &str, content: &str) -> Message {
+        insert_message(
+            conn,
+            conversation_id,
+            parent,
+            role,
+            content,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn message_path_survives_a_parent_cycle() {
+        let conn = test_conn();
+        let conversation = seed_conversation(&conn);
+        let first = insert(&conn, &conversation, None, "user", "hello");
+        let second = insert(&conn, &conversation, Some(&first.id), "assistant", "hi");
+        // Corrupt the tree on purpose: first becomes a child of second.
+        conn.execute(
+            "UPDATE messages SET parent_id = ?1 WHERE id = ?2",
+            params![second.id, first.id],
+        )
+        .unwrap();
+        set_active_leaf(&conn, &conversation, &second.id).unwrap();
+
+        // Must terminate instead of spinning forever under the DB mutex.
+        let path = list_message_path(&conn, &conversation).unwrap();
+        assert!(path.len() <= 2, "unexpected path: {}", path.len());
+    }
+
+    #[test]
+    fn saving_a_folder_without_position_keeps_the_order() {
+        let conn = test_conn();
+        let created = save_folder(
+            &conn,
+            &FolderInput {
+                id: None,
+                name: "Работа".to_string(),
+                color: None,
+                position: Some(42),
+            },
+        )
+        .unwrap();
+
+        let renamed = save_folder(
+            &conn,
+            &FolderInput {
+                id: Some(created.id.clone()),
+                name: "Работа 2".to_string(),
+                color: Some("#ff0000".to_string()),
+                position: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(renamed.name, "Работа 2");
+        assert_eq!(renamed.position, 42);
+    }
+
+    #[test]
+    fn catalog_refresh_keeps_a_manual_kind() {
+        let conn = test_conn();
+        upsert_model(&conn, "provider", "some-model", "chat").unwrap();
+        conn.execute(
+            "UPDATE models SET kind = 'image' WHERE provider_id = 'provider' AND model_id = 'some-model'",
+            [],
+        )
+        .unwrap();
+
+        upsert_model(&conn, "provider", "some-model", "chat").unwrap();
+
+        let models = list_models(&conn, Some("provider"), None).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].kind, "image");
+    }
 }

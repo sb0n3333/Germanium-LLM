@@ -111,8 +111,20 @@ fn next_daily(time: &str, from: i64) -> Option<i64> {
     let resolved = Local
         .from_local_datetime(&target)
         .earliest()
-        .or_else(|| Local.from_local_datetime(&target).latest())?;
-    Some(resolved.timestamp_millis())
+        .or_else(|| Local.from_local_datetime(&target).latest());
+    if let Some(value) = resolved {
+        return Some(value.timestamp_millis());
+    }
+    // Spring-forward gap: this wall clock time does not exist today. Move a day
+    // ahead instead of returning None (which would re-fire on every tick).
+    let next = target + chrono::Duration::days(1);
+    Some(
+        Local
+            .from_local_datetime(&next)
+            .earliest()
+            .map(|value| value.timestamp_millis())
+            .unwrap_or_else(|| from + 86_400_000),
+    )
 }
 
 #[tauri::command]
@@ -160,6 +172,26 @@ pub fn save_task(state: State<'_, AppState>, input: TaskInput) -> Result<Task, S
         .clone()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // A schedule that cannot produce a next run would otherwise store NULL and
+    // fire on every scheduler tick (every 30 s, forever).
+    if input.enabled && input.schedule_kind == "interval" {
+        if input.interval_minutes.unwrap_or(0) <= 0 {
+            return Err("the interval must be at least one minute".to_string());
+        }
+    }
+    if input.enabled && input.schedule_kind == "daily" {
+        let time = input.daily_time.as_deref().unwrap_or("");
+        let valid = time
+            .split_once(':')
+            .map(|(hours, minutes)| {
+                hours.trim().parse::<u32>().map(|h| h <= 23).unwrap_or(false)
+                    && minutes.trim().parse::<u32>().map(|m| m <= 59).unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !valid {
+            return Err("the daily time must look like HH:MM".to_string());
+        }
+    }
     let next = if input.enabled {
         next_run_at(
             &input.schedule_kind,
@@ -170,6 +202,9 @@ pub fn save_task(state: State<'_, AppState>, input: TaskInput) -> Result<Task, S
     } else {
         None
     };
+    if input.enabled && input.schedule_kind != "manual" && next.is_none() {
+        return Err("cannot compute the next run for this schedule".to_string());
+    }
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     let exists: Option<String> = conn
         .query_row("SELECT id FROM tasks WHERE id = ?1", params![id], |r| {
@@ -252,7 +287,7 @@ pub fn list_task_runs(
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![task_id, limit.unwrap_or(30)], |row| {
+        .query_map(params![task_id, limit.unwrap_or(30).clamp(1, 200)], |row| {
             Ok(TaskRun {
                 id: row.get(0)?,
                 task_id: row.get(1)?,
@@ -464,7 +499,11 @@ fn collect_due(state: &AppState) -> Result<Vec<(String, String)>, String> {
             "SELECT id, schedule_kind, interval_minutes, daily_time
              FROM tasks
              WHERE enabled = 1 AND schedule_kind != 'manual'
-               AND (next_run_at IS NULL OR next_run_at <= ?1)",
+               AND next_run_at IS NOT NULL AND next_run_at <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_runs r
+                   WHERE r.task_id = tasks.id AND r.status = 'running'
+               )",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt

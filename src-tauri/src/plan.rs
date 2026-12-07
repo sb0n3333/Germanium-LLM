@@ -18,6 +18,10 @@ fn key(conversation_id: &str) -> String {
     format!("plan.{conversation_id}")
 }
 
+/// A plan is a short checklist, not a document: keep the stored value small.
+const MAX_ITEMS: usize = 200;
+const MAX_ITEM_CHARS: usize = 500;
+
 pub fn load(conn: &Connection, conversation_id: &str) -> Vec<PlanItem> {
     db::get_setting(conn, &key(conversation_id))
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -29,8 +33,30 @@ pub fn save(
     conversation_id: &str,
     items: &[PlanItem],
 ) -> Result<(), String> {
-    let raw = serde_json::to_string(items).map_err(|e| e.to_string())?;
+    let cleaned: Vec<PlanItem> = items
+        .iter()
+        .filter_map(|item| {
+            let text: String = item.text.trim().chars().take(MAX_ITEM_CHARS).collect();
+            if text.is_empty() {
+                return None;
+            }
+            Some(PlanItem {
+                text,
+                done: item.done,
+            })
+        })
+        .take(MAX_ITEMS)
+        .collect();
+    let raw = serde_json::to_string(&cleaned).map_err(|e| e.to_string())?;
     db::set_setting(conn, &key(conversation_id), &raw).map_err(|e| e.to_string())
+}
+
+/// Plans live in the settings table, so they have to be removed with the chat.
+pub fn delete_for_conversation(conn: &Connection, conversation_id: &str) {
+    let _ = conn.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        rusqlite::params![key(conversation_id)],
+    );
 }
 
 #[tauri::command]
@@ -50,4 +76,52 @@ pub fn plan_set(
 ) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     save(&conn, &conversation_id, &items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        conn
+    }
+
+    fn item(text: &str) -> PlanItem {
+        PlanItem {
+            text: text.to_string(),
+            done: false,
+        }
+    }
+
+    #[test]
+    fn save_caps_items_and_item_length() {
+        let conn = test_conn();
+        let long = "я".repeat(MAX_ITEM_CHARS * 2);
+        let mut items = vec![item(&long), item("   "), item("ok")];
+        for index in 0..MAX_ITEMS + 20 {
+            items.push(item(&format!("item {index}")));
+        }
+
+        save(&conn, "conv", &items).unwrap();
+
+        let stored = load(&conn, "conv");
+        assert_eq!(stored.len(), MAX_ITEMS);
+        assert_eq!(stored[0].text.chars().count(), MAX_ITEM_CHARS);
+        // The blank entry is dropped, so "ok" moves to the second slot.
+        assert_eq!(stored[1].text, "ok");
+    }
+
+    #[test]
+    fn deleting_a_conversation_removes_its_plan() {
+        let conn = test_conn();
+        save(&conn, "conv", &[item("first")]).unwrap();
+        save(&conn, "other", &[item("second")]).unwrap();
+
+        delete_for_conversation(&conn, "conv");
+
+        assert!(load(&conn, "conv").is_empty());
+        assert_eq!(load(&conn, "other").len(), 1);
+    }
 }

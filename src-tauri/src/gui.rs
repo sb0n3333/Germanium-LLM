@@ -134,8 +134,6 @@ pub fn focus_window(id: i64) -> Result<(), String> {
     let hwnd = hwnd_of(id);
     if unsafe { IsIconic(hwnd) } != 0 {
         unsafe { ShowWindow(hwnd, SW_RESTORE) };
-    } else {
-        unsafe { ShowWindow(hwnd, SW_RESTORE) };
     }
     if unsafe { SetForegroundWindow(hwnd) } == 0 {
         return Err("Windows refused to focus that window".to_string());

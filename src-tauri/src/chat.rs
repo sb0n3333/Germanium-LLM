@@ -60,6 +60,14 @@ struct ErrorPayload {
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
+struct PhasePayload {
+    request_id: String,
+    /// Empty string means "no phase": clear the indicator.
+    phase: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 struct ToolRequestPayload {
     request_id: String,
     call_id: String,
@@ -86,6 +94,12 @@ pub const EVT_TOOL_REQUEST: &str = "chat://tool-request";
 pub const EVT_TOOL_RESULT: &str = "chat://tool-result";
 pub const EVT_DONE: &str = "chat://done";
 pub const EVT_ERROR: &str = "chat://error";
+/// A non-tool phase the user should see (verification, compaction).
+pub const EVT_PHASE: &str = "chat://phase";
+
+/// Default cap on agent iterations per request. Overridable via the
+/// `tools.maxSteps` setting.
+pub const DEFAULT_MAX_ROUNDS: usize = 40;
 
 pub const DIALOG_PROMPT: &str = "You are Germanium, a helpful and friendly assistant running in Dialog mode. \
 Hold a natural conversation with the user. Answer clearly and concisely, explain when it helps, and ask \
@@ -182,10 +196,18 @@ pub async fn send_chat(
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         db::model_limits(&conn, &provider_id, &model).and_then(|(_, output)| output)
     };
+    let context_tokens = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        db::model_limits(&conn, &provider_id, &model).and_then(|(context, _)| context)
+    };
     let reasoning_effort = if reasoning_supported {
         // Keep "off" so every adapter can explicitly disable provider-side
         // reasoning instead of silently falling back to the provider default.
-        conv.reasoning_effort.clone()
+        Some(
+            conv.reasoning_effort
+                .clone()
+                .unwrap_or_else(|| "off".to_string()),
+        )
     } else {
         None
     };
@@ -197,6 +219,13 @@ pub async fn send_chat(
     let tool_mode = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         tools::load_mode(&conn)
+    };
+    let max_rounds = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        db::get_setting(&conn, "tools.maxSteps")
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_ROUNDS)
+            .clamp(4, 200)
     };
 
     let search_tool = {
@@ -351,10 +380,21 @@ pub async fn send_chat(
 
     let user_message = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
+        // Only trust a parent that really belongs to this conversation: a stale
+        // id (chat switched mid-request, deleted message) would orphan the new
+        // turn and make the whole history disappear from the active path.
         let parent = parent_id
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
+            .filter(|value| {
+                conn.query_row(
+                    "SELECT 1 FROM messages WHERE id = ?1 AND conversation_id = ?2",
+                    rusqlite::params![value, conversation_id],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            })
             .map(str::to_string)
             .or_else(|| conv.active_leaf_id.clone());
         let message = db::insert_message(
@@ -428,15 +468,20 @@ pub async fn send_chat(
         .as_ref()
         .and_then(|id| history.iter().position(|m| &m.id == id));
     for (index, m) in history.iter().enumerate() {
-        if let Some(cutoff) = cutoff_index {
-            if index <= cutoff {
+        // Only trim history when the summary is actually in the prompt. On a
+        // branch that does not contain the compacted message the summary is
+        // skipped, and trimming anyway would silently drop the context.
+        if summary_active.is_some() {
+            if let Some(cutoff) = cutoff_index {
+                if index <= cutoff {
+                    continue;
+                }
+            } else if conv
+                .summary_upto
+                .is_some_and(|cutoff| m.created_at <= cutoff)
+            {
                 continue;
             }
-        } else if conv
-            .summary_upto
-            .is_some_and(|cutoff| m.created_at <= cutoff)
-        {
-            continue;
         }
         if m.role == "user" {
             if m.content.trim().is_empty() && m.attachments.is_empty() {
@@ -457,9 +502,12 @@ pub async fn send_chat(
         map.insert(request_id.clone(), cancel.clone());
     }
 
+    let app_guard = app.clone();
+    let request_guard = request_id.clone();
     let job = StreamJob {
         app,
         client: state.client.clone(),
+        stream_client: state.stream_client.clone(),
         db: state.db.clone(),
         cancellations: state.cancellations.clone(),
         pending_tools: state.pending_tools.clone(),
@@ -484,10 +532,12 @@ pub async fn send_chat(
         vertex_config,
         model,
         max_output,
+        context_tokens,
         reasoning_effort,
         temperature: conv.temperature,
         confirm_mode,
         tool_mode,
+        max_rounds,
         search_tool,
         sandbox,
         host,
@@ -501,7 +551,23 @@ pub async fn send_chat(
         messages,
     };
 
-    tokio::spawn(async move { run(job).await });
+    // A panic inside the request task would otherwise be swallowed by the
+    // runtime: no `done`, no `error`, and the UI would spin forever.
+    let cancellations_guard = state.cancellations.clone();
+    tokio::spawn(async move {
+        if let Err(error) = tokio::spawn(async move { run(job).await }).await {
+            let _ = app_guard.emit(
+                EVT_ERROR,
+                ErrorPayload {
+                    request_id: request_guard.clone(),
+                    error: format!("internal error: {error}"),
+                },
+            );
+            if let Ok(mut map) = cancellations_guard.lock() {
+                map.remove(&request_guard);
+            }
+        }
+    });
 
     Ok(())
 }
@@ -513,10 +579,18 @@ pub fn cancel_chat(state: State<'_, AppState>, request_id: String) {
             flag.store(true, Ordering::SeqCst);
         }
     }
-    // Unblock any tool approval waiting on this request.
+    // Unblock only the approvals waiting on this request: draining the whole
+    // map would silently deny a tool prompt in another chat.
     if let Ok(mut pending) = state.pending_tools.lock() {
-        for (_, approval) in pending.drain() {
-            let _ = approval.tx.send(false);
+        let keys: Vec<String> = pending
+            .iter()
+            .filter(|(_, approval)| approval.request_id == request_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            if let Some(approval) = pending.remove(&key) {
+                let _ = approval.tx.send(false);
+            }
         }
     }
 }
@@ -571,6 +645,30 @@ mod step_tests {
     fn summary_is_capped() {
         let value = "x".repeat(500);
         assert_eq!(summary(&value).chars().count(), 300);
+    }
+
+    #[test]
+    fn tool_arguments_are_always_valid_json_objects() {
+        assert_eq!(normalise_arguments(""), "{}");
+        assert_eq!(normalise_arguments("   "), "{}");
+        assert_eq!(normalise_arguments("{\"a\":1}"), "{\"a\":1}");
+        assert_eq!(normalise_arguments("{\"a\":"), "{}");
+        assert_eq!(normalise_arguments("[1,2]"), "{}");
+        assert_eq!(normalise_arguments("null"), "{}");
+    }
+
+    #[test]
+    fn tool_status_reports_failures_and_denials() {
+        assert_eq!(tool_status("host_run", "ok", false), "completed");
+        assert_eq!(tool_status("host_run", "anything", true), "denied");
+        assert_eq!(
+            tool_status("host_run", "host_run failed: nope", false),
+            "failed"
+        );
+        assert_eq!(
+            tool_status("web_search", "web_search timed out after 90s", false),
+            "failed"
+        );
     }
 }
 
@@ -1405,9 +1503,118 @@ fn summary(value: &str) -> String {
     value.chars().take(300).collect()
 }
 
+/// Tool results are plain strings. Our own failures always start with
+/// `<tool> failed` or `<tool> timed out`, so the stored step can say so
+/// instead of reporting every error as a success.
+fn tool_status(name: &str, output: &str, denied: bool) -> String {
+    if denied {
+        return "denied".to_string();
+    }
+    if output.starts_with(&format!("{name} failed"))
+        || output.starts_with(&format!("{name} timed out"))
+    {
+        "failed".to_string()
+    } else {
+        "completed".to_string()
+    }
+}
+
+/// Turn a provider rejection into something the user can act on. Context
+/// overflow is the common one: it looks like a generic 400 otherwise.
+fn provider_error(status: reqwest::StatusCode, body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    let overflow = lower.contains("context length")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
+        || lower.contains("too many tokens")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("exceeds the maximum");
+    if overflow {
+        return "The conversation no longer fits the model's context window. Run /compact to summarise it and continue.".to_string();
+    }
+    format!(
+        "HTTP {}: {}",
+        status.as_u16(),
+        body.chars().take(800).collect::<String>()
+    )
+}
+
+/// Providers require `arguments` to be a JSON *object* string. Models regularly
+/// stream an empty string or truncated JSON; replaying that in the assistant
+/// turn makes the next request fail with HTTP 400.
+fn normalise_arguments(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(_)) => trimmed.to_string(),
+        _ => "{}".to_string(),
+    }
+}
+
+/// Budget for a single tool result, derived from the model's context window.
+/// A fixed limit is wrong for both ends: 4 MB breaks an 8k local model, 20k
+/// chars is already 70% of its window.
+fn tool_output_limit(context_tokens: Option<i64>) -> usize {
+    let chars = match context_tokens {
+        Some(context) if context > 0 => (context as f64 * 0.15 * 4.0) as usize,
+        _ => 60_000,
+    };
+    chars.clamp(2_000, 200_000)
+}
+
+/// Cut a tool result down to `chars`, on a character boundary, and say so.
+fn truncate_tool_output(text: String, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text;
+    }
+    let total = text.chars().count();
+    let mut out: String = text.chars().take(chars).collect();
+    out.push_str(&format!(
+        "\n… [output truncated: {chars} of {total} characters shown]"
+    ));
+    out
+}
+
+fn clamp_tool_output(text: String, context_tokens: Option<i64>) -> String {
+    truncate_tool_output(text, tool_output_limit(context_tokens))
+}
+
+/// Keep only the newest screenshots: the agent can capture many per session
+/// and nothing else ever cleans `media/gui` up.
+fn prune_screenshots(dir: &std::path::Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("screen-")
+        })
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    let excess = files.len() - keep;
+    for (_, path) in files.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 struct StreamJob {
     app: AppHandle,
     client: reqwest::Client,
+    stream_client: reqwest::Client,
     db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     cancellations: Arc<std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pending_tools: Arc<std::sync::Mutex<HashMap<String, crate::state::PendingApproval>>>,
@@ -1432,10 +1639,13 @@ struct StreamJob {
     vertex_config: Option<vertex::VertexConfig>,
     model: String,
     max_output: Option<i64>,
+    context_tokens: Option<i64>,
     reasoning_effort: Option<String>,
     temperature: Option<f64>,
     confirm_mode: String,
     tool_mode: tools::ToolExecutionMode,
+    /// Security bound on agent iterations for one request.
+    max_rounds: usize,
     search_tool: Option<SearchToolConfig>,
     sandbox: Option<SandboxSettings>,
     host: Option<host::HostSettings>,
@@ -1531,6 +1741,16 @@ impl StreamJob {
         );
     }
 
+    fn emit_phase(&self, phase: &str) {
+        let _ = self.app.emit(
+            EVT_PHASE,
+            PhasePayload {
+                request_id: self.request_id.clone(),
+                phase: phase.to_string(),
+            },
+        );
+    }
+
     fn emit_tool_result(
         &self,
         call_id: &str,
@@ -1555,7 +1775,7 @@ impl StreamJob {
                 denied,
                 duration_ms: Some(duration_ms),
                 diff: diff.clone(),
-                status: "completed".to_string(),
+                status: tool_status(name, output, denied),
             });
         }
         let _ = self.app.emit(
@@ -1588,8 +1808,6 @@ impl StreamJob {
         let dangerous = matches!(
             name,
             "run_shell"
-                | "write_file"
-                | "delete_file"
                 | "host_write_file"
                 | "host_edit_file"
                 | "host_run"
@@ -1602,7 +1820,9 @@ impl StreamJob {
                 | "gui_mouse"
                 | "gui_type"
                 | "gui_key"
-        );
+        // An MCP server can read files, run commands or touch the network, so
+        // its tools are never safe to run silently in "dangerous only" mode.
+        ) || name.starts_with("mcp__");
         // A previous “always in this chat / project” decision skips the prompt.
         if let Ok(conn) = self.db.lock() {
             if crate::permissions::is_allowed_in(
@@ -1632,6 +1852,7 @@ impl StreamJob {
                     call_id.to_string(),
                     crate::state::PendingApproval {
                         tx,
+                        request_id: self.request_id.clone(),
                         conversation_id: self.conversation_id.clone(),
                         tool: name.to_string(),
                     },
@@ -1795,6 +2016,9 @@ impl StreamJob {
     /// output when it exits non-zero, or `None` when verification passed or is
     /// not configured.
     async fn verify_failure(&self) -> Option<String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return None;
+        }
         let (command_text, root) = {
             let conn = self.db.lock().ok()?;
             let command_text = db::get_setting(
@@ -1809,7 +2033,17 @@ impl StreamJob {
             let root = crate::workspace::engine_root(&conn, &self.conversation_id).ok()?;
             (command_text, root)
         };
-        let result = crate::verify::run_command(&root, &command_text).await.ok()?;
+        let result = {
+            // Show the phase: a full test suite can run for minutes and the UI
+            // would otherwise look frozen after a patch.
+            self.emit_phase("verify");
+            let result = crate::verify::run_command(&root, &command_text).await;
+            self.emit_phase("");
+            result.ok()?
+        };
+        if self.cancel.load(Ordering::SeqCst) {
+            return None;
+        }
         if result.code == 0 {
             return None;
         }
@@ -1828,11 +2062,197 @@ impl StreamJob {
         Some(text)
     }
 
+    /// One last request with tools disabled. A turn that exhausted the tool
+    /// rounds (or that only ever emitted tool calls) gets a chance to write a
+    /// real final answer instead of leaving an empty assistant message.
+    async fn final_answer_without_tools(&self, messages: &[Value]) -> Option<String> {
+        let url = format!(
+            "{}/chat/completions",
+            self.base_url.trim().trim_end_matches('/')
+        );
+        let mut history = messages.to_vec();
+        history.push(json!({
+            "role": "user",
+            "content": "Do not call any more tools. Reply to the user now with a short final \
+                        answer: what you did, what the result is, and what is left to do."
+        }));
+        let body = json!({
+            "model": self.model,
+            "stream": false,
+            "messages": history,
+        });
+        let mut request = self
+            .client
+            .post(&url)
+            .json(&body)
+            .timeout(Duration::from_secs(120));
+        if let Some(key) = self.api_key.as_ref() {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let value: Value = response.json().await.ok()?;
+        let text = value["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    /// Anthropic does not speak the OpenAI shape, so a turn that ran out of
+    /// rounds needs its own "answer now, no tools" request. The last message
+    /// is usually a tool_result, and a second user turn would break the
+    /// user/assistant alternation, so the instruction joins that message.
+    async fn final_answer_anthropic(
+        &self,
+        conversation: &[Value],
+        system: &str,
+    ) -> Option<String> {
+        let url = format!("{}/messages", self.base_url.trim().trim_end_matches('/'));
+        let instruction = "Do not call any more tools. Reply to the user now with a short \
+                           final answer: what you did, what the result is, and what is left to do.";
+        let mut history = conversation.to_vec();
+        match history.last_mut() {
+            Some(last) if last["role"] == "user" => {
+                if let Some(blocks) = last["content"].as_array_mut() {
+                    blocks.push(json!({ "type": "text", "text": instruction }));
+                } else {
+                    let text = last["content"].as_str().unwrap_or("").to_string();
+                    last["content"] = json!([{
+                        "type": "text",
+                        "text": format!("{text}\n\n{instruction}")
+                    }]);
+                }
+            }
+            _ => history.push(json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": instruction }]
+            })),
+        }
+
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": self.max_output.unwrap_or(4096).max(512),
+            "messages": history,
+        });
+        if !system.is_empty() {
+            body["system"] = json!(system);
+        }
+        let mut request = self
+            .client
+            .post(&url)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .timeout(Duration::from_secs(120));
+        if let Some(key) = self.api_key.as_ref() {
+            request = request.header("x-api-key", key);
+        }
+        let response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let value: Value = response.json().await.ok()?;
+        let text = value["content"]
+            .as_array()?
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    /// Gemini counterpart of `final_answer_without_tools`, for both AI Studio
+    /// and Vertex. The conversation keeps the native `contents` shape.
+    async fn final_answer_gemini(&self, conversation: &[Value], system: &str) -> Option<String> {
+        let model = gemini_model_name(&self.model);
+        let url = match self.vertex_config.as_ref() {
+            Some(config) => vertex::generate_url(config, &self.model),
+            None => format!(
+                "{}/models/{}:generateContent",
+                self.base_url.trim().trim_end_matches('/'),
+                model
+            ),
+        };
+        let instruction = "Do not call any more tools. Reply to the user now with a short \
+                           final answer: what you did, what the result is, and what is left to do.";
+        let mut history = conversation.to_vec();
+        history.push(json!({ "role": "user", "parts": [{ "text": instruction }] }));
+
+        let mut body = json!({ "contents": history });
+        if !system.is_empty() {
+            body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+        }
+        let mut request = self
+            .client
+            .post(&url)
+            .json(&body)
+            .timeout(Duration::from_secs(120));
+        if let Some(config) = self.vertex_config.as_ref() {
+            let token = vertex::access_token(
+                &self.client,
+                &self.vertex_tokens,
+                &self.provider_id,
+                config,
+                false,
+            )
+            .await
+            .ok()?;
+            request = request.bearer_auth(token);
+        } else if let Some(key) = self.api_key.as_ref() {
+            request = request.header("x-goog-api-key", key);
+        }
+        let response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let value: Value = response.json().await.ok()?;
+        let text = value["candidates"][0]["content"]["parts"]
+            .as_array()?
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
     fn stream_idle_secs(&self) -> u64 {
         match self.tool_mode {
             tools::ToolExecutionMode::Stepwise => 12,
             tools::ToolExecutionMode::Opencode => 12,
             tools::ToolExecutionMode::Classic => 45,
+        }
+    }
+
+    /// Start a streaming request. Fails fast when the provider never answers,
+    /// but never caps the response body: a long agent run must not be cut off.
+    async fn send_stream(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, String> {
+        match tokio::time::timeout(Duration::from_secs(120), request.send()).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("the provider did not respond within 120 s".to_string()),
         }
     }
 
@@ -1845,12 +2265,16 @@ impl StreamJob {
             tools::ToolExecutionMode::Opencode => 90,
             tools::ToolExecutionMode::Classic => 300,
         };
-        match tokio::time::timeout(Duration::from_secs(secs), self.execute_tool(call_id, name, args))
-            .await
+        let output = match tokio::time::timeout(
+            Duration::from_secs(secs),
+            self.execute_tool(call_id, name, args),
+        )
+        .await
         {
             Ok(output) => output,
             Err(_) => format!("{name} timed out after {secs}s"),
-        }
+        };
+        clamp_tool_output(output, self.context_tokens)
     }
 
     async fn execute_tool(&self, call_id: &str, name: &str, args: &Value) -> String {
@@ -2066,6 +2490,7 @@ impl StreamJob {
                 let path = dir.join(format!("screen-{stamp}.png"));
                 match gui::screenshot(&path) {
                     Ok(info) => {
+                        prune_screenshots(&dir, 20);
                         let mut text = format!(
                             "Screenshot saved to {} (virtual screen at {},{} {}x{}).",
                             info.path, info.x, info.y, info.width, info.height
@@ -2162,6 +2587,12 @@ impl StreamJob {
                             } else {
                                 text.push_str(&format!("    {} ({} bytes)\n", entry.relative, entry.size));
                             }
+                        }
+                        if entries.len() > 300 {
+                            text.push_str(&format!(
+                                "... {} more entries not shown; narrow the path.\n",
+                                entries.len() - 300
+                            ));
                         }
                         text
                     }
@@ -2839,9 +3270,14 @@ fn disable_openai_reasoning(body: &mut Value, base_url: &str) {
         body["reasoning"] = json!({ "enabled": false });
     } else if host.contains("api.deepseek.com") {
         body["thinking"] = json!({ "type": "disabled" });
-    } else {
-        body["reasoning_effort"] = json!("none");
+    } else if host.contains("dashscope") || host.contains("aliyuncs.com") {
+        body["enable_thinking"] = json!(false);
+    } else if host.contains("api.openai.com") || host.contains("openai.azure.com") {
+        // OpenAI rejects "none"; "minimal" is the lowest valid effort.
+        body["reasoning_effort"] = json!("minimal");
     }
+    // Unknown and local hosts: send nothing. Broadcasting every known field
+    // makes strict gateways answer 400 on the first request of every message.
 }
 
 fn apply_openai_reasoning(body: &mut Value, effort: Option<&str>, base_url: &str) {
@@ -2861,19 +3297,27 @@ async fn finish_native(
     usage_input: i64,
     usage_output: i64,
     cancelled: bool,
-    emit_final: bool,
 ) -> Result<(), String> {
-    if emit_final && !content.is_empty() {
-        job.emit_delta(&content);
-    }
-    if content.is_empty() && thinking.is_empty() && !cancelled {
+    let has_content = !content.trim().is_empty();
+    let has_thinking = !thinking.trim().is_empty();
+    let steps = job.take_steps();
+
+    if !has_content && !has_thinking && !cancelled {
         return Err("empty response from provider".to_string());
+    }
+
+    // A cancelled turn that produced nothing at all must not be persisted:
+    // an assistant message with no text renders as an endless typing
+    // indicator, and it survives restarts because it is a database row.
+    if !has_content && !has_thinking && steps.is_empty() {
+        job.finish(transient_reply(job), cancelled);
+        return Ok(());
     }
 
     let (duration_ms, ttft_ms) = job.metrics();
     let message = {
         let conn = job.db.lock().map_err(|e| e.to_string())?;
-        let thinking_opt = if thinking.is_empty() || job.reasoning_effort.as_deref() == Some("off") {
+        let thinking_opt = if job.reasoning_effort.as_deref() == Some("off") || thinking.is_empty() {
             None
         } else {
             Some(thinking.as_str())
@@ -2892,7 +3336,7 @@ async fn finish_native(
             ttft_ms,
             Some(&job.model),
             Some(&job.provider_id),
-            &job.take_steps(),
+            &steps,
             job.reasoning_duration(),
         )
         .map_err(|e| e.to_string())?;
@@ -2904,21 +3348,47 @@ async fn finish_native(
 
     let is_first_turn = job.messages.iter().filter(|m| m["role"].as_str() == Some("assistant")).count() == 0;
     if !cancelled && is_first_turn && !message.content.trim().is_empty() {
-        generate_smart_title(job, &message.content).await;
-    }
-    let is_first_turn = job.messages.iter().filter(|m| m["role"].as_str() == Some("assistant")).count() == 0;
-    if !cancelled && is_first_turn && !message.content.trim().is_empty() {
-        generate_smart_title(job, &message.content).await;
+        // Never let a slow title request hold the UI in "streaming": the
+        // answer is already complete at this point.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            generate_smart_title(job, &message.content),
+        )
+        .await;
     }
     job.finish(message, cancelled);
     Ok(())
+}
+
+/// A done-payload reply that is not written to the database. The UI uses it to
+/// clear the stream; it never appends it because its content is empty.
+fn transient_reply(job: &StreamJob) -> Message {
+    Message {
+        id: String::new(),
+        conversation_id: job.conversation_id.clone(),
+        parent_id: Some(job.user_message_id.clone()),
+        role: "assistant".to_string(),
+        content: String::new(),
+        thinking: None,
+        attachments: Vec::new(),
+        input_tokens: None,
+        output_tokens: None,
+        duration_ms: None,
+        ttft_ms: None,
+        model: None,
+        provider_id: None,
+        steps: Vec::new(),
+        reasoning_ms: None,
+        created_at: db::now(),
+        branch_count: 0,
+        branch_index: 0,
+    }
 }
 
 async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
     let (system, mut conversation) = anthropic_messages(&job.messages);
     let definitions = tool_definitions(job);
     let tools = anthropic_tool_definitions(&definitions);
-    let tools_enabled = !tools.is_empty();
 
     let url = format!("{}/messages", job.base_url.trim().trim_end_matches('/'));
     let mut final_content = String::new();
@@ -2928,7 +3398,7 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
     let mut usage_output = 0i64;
     let mut verify_attempts = 0u32;
 
-    for round in 0..12 {
+    for _ in 0..job.max_rounds {
         let mut max_tokens = job.max_output.unwrap_or(4096).max(512);
         let mut body = json!({
             "model": job.model,
@@ -2939,10 +3409,6 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
         if !system.is_empty() {
             body["system"] = json!(system);
         }
-        if let Some(temperature) = job.temperature {
-            // Anthropic rejects values above 1.0.
-            body["temperature"] = json!(temperature.min(1.0));
-        }
         if let Some(effort) = job.reasoning_effort.as_ref() {
             let budget = anthropic_thinking_budget(effort);
             if budget > 0 {
@@ -2951,12 +3417,20 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
                 body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
             }
         }
+        // Anthropic rejects any temperature other than 1 while extended
+        // thinking is enabled, so the slider is only applied without thinking.
+        if job.reasoning_effort.as_deref().map(anthropic_thinking_budget).unwrap_or(0) == 0 {
+            if let Some(temperature) = job.temperature {
+                // Anthropic rejects values above 1.0.
+                body["temperature"] = json!(temperature.min(1.0));
+            }
+        }
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.clone());
         }
 
         let mut request = job
-            .client
+            .stream_client
             .post(&url)
             .header("anthropic-version", "2023-06-01")
             .json(&body);
@@ -2964,15 +3438,11 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
             request = request.header("x-api-key", key);
         }
 
-        let response = request.send().await.map_err(|e| e.to_string())?;
+        let response = job.send_stream(request).await?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                text.chars().take(800).collect::<String>()
-            ));
+            return Err(provider_error(status, &text));
         }
 
         let mut stream = response.bytes_stream();
@@ -2981,6 +3451,10 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
         let mut thinking = String::new();
         let mut calls: Vec<(String, String, String)> = Vec::new();
         let mut current_tool: Option<(String, String, String)> = None;
+        // Extended thinking must be replayed verbatim (with its signature) on
+        // the next tool round, otherwise Anthropic answers 400.
+        let mut thinking_blocks: Vec<(String, String)> = Vec::new();
+        let mut current_thinking: Option<(String, String)> = None;
         let mut finished = false;
         let mut round_cancelled = false;
 
@@ -3029,12 +3503,21 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
                         }
                         Some("content_block_start") => {
                             let block = &value["content_block"];
-                            if block["type"].as_str() == Some("tool_use") {
-                                current_tool = Some((
-                                    block["id"].as_str().unwrap_or("").to_string(),
-                                    block["name"].as_str().unwrap_or("").to_string(),
-                                    String::new(),
-                                ));
+                            match block["type"].as_str() {
+                                Some("tool_use") => {
+                                    current_tool = Some((
+                                        block["id"].as_str().unwrap_or("").to_string(),
+                                        block["name"].as_str().unwrap_or("").to_string(),
+                                        String::new(),
+                                    ));
+                                }
+                                Some("thinking") => {
+                                    current_thinking = Some((
+                                        block["thinking"].as_str().unwrap_or("").to_string(),
+                                        block["signature"].as_str().unwrap_or("").to_string(),
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
                         Some("content_block_delta") => {
@@ -3045,16 +3528,24 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
                                         content.push_str(text);
                                         job.mark_first_token();
                                         job.mark_reasoning_done();
-                                        if !tools_enabled {
-                                            job.emit_delta(text);
-                                        }
+                                        job.emit_delta(text);
                                     }
                                 }
                                 Some("thinking_delta") => {
                                     if let Some(text) = delta["thinking"].as_str() {
                                         thinking.push_str(text);
+                                        if let Some(block) = current_thinking.as_mut() {
+                                            block.0.push_str(text);
+                                        }
                                         job.mark_first_token();
                                         job.emit_reasoning(text);
+                                    }
+                                }
+                                Some("signature_delta") => {
+                                    if let Some(signature) = delta["signature"].as_str() {
+                                        if let Some(block) = current_thinking.as_mut() {
+                                            block.1.push_str(signature);
+                                        }
                                     }
                                 }
                                 Some("input_json_delta") => {
@@ -3070,6 +3561,11 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
                         Some("content_block_stop") => {
                             if let Some(tool) = current_tool.take() {
                                 calls.push(tool);
+                            }
+                            if let Some(block) = current_thinking.take() {
+                                if !block.1.is_empty() {
+                                    thinking_blocks.push(block);
+                                }
                             }
                         }
                         Some("message_delta") => {
@@ -3136,6 +3632,15 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
         }
 
         let mut assistant_blocks = Vec::new();
+        // Thinking blocks go first and carry their signature; without them the
+        // follow-up turn with tool_result is rejected by the API.
+        for (text, signature) in &thinking_blocks {
+            assistant_blocks.push(json!({
+                "type": "thinking",
+                "thinking": text,
+                "signature": signature
+            }));
+        }
         if !content.is_empty() {
             assistant_blocks.push(json!({ "type": "text", "text": content }));
         }
@@ -3176,9 +3681,20 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
         }
         conversation.push(json!({ "role": "user", "content": result_blocks }));
 
-        if round == 11 {
-            final_content = content;
-            final_thinking = thinking;
+        // Keep the last non-empty answer: a turn can spend its final round on
+        // tool calls and still have produced text in an earlier round.
+        if !content.trim().is_empty() {
+            final_content = content.clone();
+        }
+        if !thinking.trim().is_empty() {
+            final_thinking = thinking.clone();
+        }
+    }
+
+    if final_content.trim().is_empty() && !cancelled {
+        if let Some(text) = job.final_answer_anthropic(&conversation, &system).await {
+            job.emit_delta(&text);
+            final_content = text;
         }
     }
 
@@ -3189,7 +3705,6 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
         usage_input,
         usage_output,
         cancelled,
-        tools_enabled,
     ).await
 }
 
@@ -3197,7 +3712,6 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
     let (system, mut conversation) = gemini_contents(&job.messages);
     let definitions = tool_definitions(job);
     let tools = gemini_tool_definitions(&definitions);
-    let tools_enabled = !tools.is_empty();
     let model = gemini_model_name(&job.model);
 
     let url = match job.vertex_config.as_ref() {
@@ -3215,7 +3729,7 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
     let mut usage_output = 0i64;
     let mut verify_attempts = 0u32;
 
-    for round in 0..12 {
+    for _ in 0..job.max_rounds {
         let mut body = json!({ "contents": conversation });
         if !system.is_empty() {
             body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
@@ -3244,8 +3758,9 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
         }
 
         let mut attempt = 0;
+        let mut dropped_thinking = false;
         let response = loop {
-            let mut request = job.client.post(&url).json(&body);
+            let mut request = job.stream_client.post(&url).json(&body);
             if let Some(config) = job.vertex_config.as_ref() {
                 let token = vertex::access_token(
                     &job.client,
@@ -3260,7 +3775,7 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
                 request = request.header("x-goog-api-key", key);
             }
 
-            let response = request.send().await.map_err(|e| e.to_string())?;
+            let response = job.send_stream(request).await?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED
                 && job.vertex_config.is_some()
                 && attempt == 0
@@ -3270,17 +3785,25 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
                 attempt = 1;
                 continue;
             }
+            // Gemini 2.5 Pro cannot disable thinking and older models reject
+            // the field entirely; drop it once instead of failing the turn.
+            if response.status() == reqwest::StatusCode::BAD_REQUEST
+                && !dropped_thinking
+                && body["generationConfig"].get("thinkingConfig").is_some()
+            {
+                dropped_thinking = true;
+                if let Some(config) = body["generationConfig"].as_object_mut() {
+                    config.remove("thinkingConfig");
+                }
+                continue;
+            }
             break response;
         };
 
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                text.chars().take(800).collect::<String>()
-            ));
+            return Err(provider_error(status, &text));
         }
 
         let mut stream = response.bytes_stream();
@@ -3350,9 +3873,7 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
                                 } else {
                                     content.push_str(text);
                                     job.mark_reasoning_done();
-                                    if !tools_enabled {
-                                        job.emit_delta(text);
-                                    }
+                                    job.emit_delta(text);
                                 }
                             }
                             if let Some(call) = part.get("functionCall") {
@@ -3445,9 +3966,20 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
         }
         conversation.push(json!({ "role": "user", "parts": response_parts }));
 
-        if round == 11 {
-            final_content = content;
-            final_thinking = thinking;
+        // Keep the last non-empty answer: a turn can spend its final round on
+        // tool calls and still have produced text in an earlier round.
+        if !content.trim().is_empty() {
+            final_content = content.clone();
+        }
+        if !thinking.trim().is_empty() {
+            final_thinking = thinking.clone();
+        }
+    }
+
+    if final_content.trim().is_empty() && !cancelled {
+        if let Some(text) = job.final_answer_gemini(&conversation, &system).await {
+            job.emit_delta(&text);
+            final_content = text;
         }
     }
 
@@ -3458,7 +3990,6 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
         usage_input,
         usage_output,
         cancelled,
-        tools_enabled,
     ).await
 }
 
@@ -3645,7 +4176,7 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
         }
     };
 
-    for round in 0..12 {
+    for _ in 0..job.max_rounds {
         if job.cancel.load(Ordering::SeqCst) {
             cancelled = true;
             break;
@@ -3661,11 +4192,11 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             body["tools"] = definitions.clone();
             body["tool_choice"] = json!("auto");
         }
-        let mut request = job.client.post(&url).json(&body);
+        let mut request = job.stream_client.post(&url).json(&body);
         if let Some(key) = job.api_key.as_ref() {
             request = request.bearer_auth(key);
         }
-        let mut response = request.send().await.map_err(|e| e.to_string())?;
+        let mut response = job.send_stream(request).await?;
         let mut status = response.status();
         // Some OpenAI-compatible servers reject “none” as a reasoning value.
         // When reasoning was explicitly disabled, retry once without the field
@@ -3679,18 +4210,18 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
                 map.remove("reasoning");
                 map.remove("thinking");
             }
-            let mut retry = job.client.post(&url).json(&fallback);
+            let mut retry = job.stream_client.post(&url).json(&fallback);
             if let Some(key) = job.api_key.as_ref() {
                 retry = retry.bearer_auth(key);
             }
-            if let Ok(next) = retry.send().await {
+            if let Ok(next) = job.send_stream(retry).await {
                 response = next;
                 status = response.status();
             }
         }
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(format!("HTTP {}: {}", status.as_u16(), text.chars().take(800).collect::<String>()));
+            return Err(provider_error(status, &text));
         }
 
         let mut stream = response.bytes_stream();
@@ -3741,6 +4272,7 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
                                 content.push_str(text);
                                 job.mark_first_token();
                                 job.mark_reasoning_done();
+                                job.emit_delta(text);
                             }
                         }
                         if let Some(text) = delta["reasoning_content"].as_str() {
@@ -3774,7 +4306,15 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
 
         let ordered: Vec<(String, String, String)> = calls
             .into_iter()
-            .map(|(_, call)| (call.id, call.name, call.arguments))
+            .filter(|(_, call)| !call.name.trim().is_empty())
+            .map(|(_, call)| {
+                let id = if call.id.trim().is_empty() {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    call.id
+                };
+                (id, call.name, normalise_arguments(&call.arguments))
+            })
             .collect();
         if ordered.is_empty() {
             if job.patch_applied.swap(false, Ordering::SeqCst) && verify_attempts < 2 {
@@ -3867,13 +4407,24 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
                 let _ = db::set_setting(&conn, &resume_key, &raw);
             }
         }
-        if round == 11 {
-            final_content = content;
-            final_thinking = thinking;
+        // Keep the last non-empty answer: a turn can spend its final round on
+        // tool calls and still have produced text in an earlier round.
+        if !content.trim().is_empty() {
+            final_content = content.clone();
+        }
+        if !thinking.trim().is_empty() {
+            final_thinking = thinking.clone();
         }
     }
 
-    let result = finish_native(job, final_content, final_thinking, usage_input, usage_output, cancelled, true).await;
+    if final_content.trim().is_empty() && !cancelled {
+        if let Some(text) = job.final_answer_without_tools(&messages).await {
+            job.emit_delta(&text);
+            final_content = text;
+        }
+    }
+
+    let result = finish_native(job, final_content, final_thinking, usage_input, usage_output, cancelled).await;
     if result.is_ok() {
         if let Ok(conn) = job.db.lock() {
             let _ = conn.execute(
@@ -3910,7 +4461,7 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
     let mut usage_output = 0i64;
     let mut verify_attempts = 0u32;
 
-    for round in 0..12 {
+    for _ in 0..job.max_rounds {
         let mut body = json!({
             "model": job.model,
             "stream": true,
@@ -3926,12 +4477,12 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             body["tool_choice"] = json!("auto");
         }
 
-        let mut request = job.client.post(&url).json(&body);
+        let mut request = job.stream_client.post(&url).json(&body);
         if let Some(key) = job.api_key.as_ref() {
             request = request.bearer_auth(key);
         }
 
-        let mut response = request.send().await.map_err(|e| e.to_string())?;
+        let mut response = job.send_stream(request).await?;
         let mut status = response.status();
         if status == reqwest::StatusCode::BAD_REQUEST
             && job.reasoning_effort.as_deref() == Some("off")
@@ -3942,19 +4493,18 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
                 map.remove("reasoning");
                 map.remove("thinking");
             }
-            let mut retry = job.client.post(&url).json(&fallback);
+            let mut retry = job.stream_client.post(&url).json(&fallback);
             if let Some(key) = job.api_key.as_ref() {
                 retry = retry.bearer_auth(key);
             }
-            if let Ok(next) = retry.send().await {
+            if let Ok(next) = job.send_stream(retry).await {
                 response = next;
                 status = response.status();
             }
         }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            let body = body.chars().take(800).collect::<String>();
-            return Err(format!("HTTP {}: {}", status.as_u16(), body));
+            return Err(provider_error(status, &body));
         }
 
         let mut stream = response.bytes_stream();
@@ -4018,9 +4568,7 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
                                 content.push_str(part);
                                 job.mark_first_token();
                                 job.mark_reasoning_done();
-                                if !tools_enabled {
-                                    job.emit_delta(part);
-                                }
+                                job.emit_delta(part);
                             }
                         }
                         let reasoning = delta["reasoning_content"]
@@ -4099,6 +4647,9 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
 
         let resolved: Vec<(String, &ToolCallAccum)> = calls
             .values()
+            // A call without a name cannot be executed or replayed; drop it
+            // before it poisons the next request.
+            .filter(|tc| !tc.name.trim().is_empty())
             .map(|tc| {
                 let id = if tc.id.is_empty() {
                     uuid::Uuid::new_v4().to_string()
@@ -4109,13 +4660,22 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             })
             .collect();
 
+        if resolved.is_empty() {
+            final_content = content;
+            final_thinking = thinking;
+            break;
+        }
+
         let assistant_calls: Vec<Value> = resolved
             .iter()
             .map(|(id, tc)| {
                 json!({
                     "id": id,
                     "type": "function",
-                    "function": { "name": tc.name, "arguments": tc.arguments }
+                    // Providers reject the whole request when the arguments
+                    // are not a valid JSON string; models do emit "" or a
+                    // truncated object.
+                    "function": { "name": tc.name, "arguments": normalise_arguments(&tc.arguments) }
                 })
             })
             .collect();
@@ -4158,56 +4718,22 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             }));
         }
 
-        if round == 11 {
-            final_content = content;
-            final_thinking = thinking;
+        // Keep the last non-empty answer: a turn can spend its final round on
+        // tool calls and still have produced text in an earlier round.
+        if !content.trim().is_empty() {
+            final_content = content.clone();
+        }
+        if !thinking.trim().is_empty() {
+            final_thinking = thinking.clone();
         }
     }
 
-    if tools_enabled && !final_content.is_empty() {
-        job.emit_delta(&final_content);
+    if final_content.trim().is_empty() && !cancelled {
+        if let Some(text) = job.final_answer_without_tools(&messages).await {
+            job.emit_delta(&text);
+            final_content = text;
+        }
     }
 
-    if final_content.is_empty() && final_thinking.is_empty() && !cancelled {
-        return Err("empty response from provider".to_string());
-    }
-
-    let (duration_ms, ttft_ms) = job.metrics();
-    let message = {
-        let conn = job.db.lock().map_err(|e| e.to_string())?;
-        let thinking_opt = if final_thinking.is_empty() {
-            None
-        } else {
-            Some(final_thinking.as_str())
-        };
-        let msg = db::insert_message_full(
-            &conn,
-            &job.conversation_id,
-            Some(&job.user_message_id),
-            "assistant",
-            &final_content,
-            thinking_opt,
-            &[],
-            (usage_input > 0).then_some(usage_input),
-            (usage_output > 0).then_some(usage_output),
-            Some(duration_ms),
-            ttft_ms,
-            Some(&job.model),
-            Some(&job.provider_id),
-            &job.take_steps(),
-            job.reasoning_duration(),
-        )
-        .map_err(|e| e.to_string())?;
-        db::set_active_leaf(&conn, &job.conversation_id, &msg.id)
-            .map_err(|e| e.to_string())?;
-        db::touch_conversation(&conn, &job.conversation_id).map_err(|e| e.to_string())?;
-        msg
-    };
-
-    let is_first_turn = job.messages.iter().filter(|m| m["role"].as_str() == Some("assistant")).count() == 0;
-    if !cancelled && is_first_turn && !message.content.trim().is_empty() {
-        generate_smart_title(job, &message.content).await;
-    }
-    job.finish(message, cancelled);
-    Ok(())
+    finish_native(job, final_content, final_thinking, usage_input, usage_output, cancelled).await
 }

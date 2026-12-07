@@ -272,10 +272,21 @@ fn diff_preview(path: &str, old: &str, new: &str) -> String {
     let diff = TextDiff::from_lines(old, new);
     let mut out = String::new();
     out.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
-    for (index, group) in diff.grouped_ops(3).iter().enumerate() {
-        let _ = index;
+    for group in diff.grouped_ops(3) {
+        let old_start = group.first().map(|op| op.old_range().start).unwrap_or(0);
+        let old_end = group.last().map(|op| op.old_range().end).unwrap_or(old_start);
+        let new_start = group.first().map(|op| op.new_range().start).unwrap_or(0);
+        let new_end = group.last().map(|op| op.new_range().end).unwrap_or(new_start);
+        // Hunk header so the preview carries line numbers like a real diff.
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_start + 1,
+            old_end - old_start,
+            new_start + 1,
+            new_end - new_start
+        ));
         for op in group {
-            for change in diff.iter_changes(op) {
+            for change in diff.iter_changes(&op) {
                 let sign = match change.tag() {
                     ChangeTag::Delete => '-',
                     ChangeTag::Insert => '+',
@@ -390,8 +401,16 @@ pub fn apply_at_root(
         planned.push((path, original, next));
     }
     if !dry_run {
-        for (path, _, next) in &planned {
-            std::fs::write(path, next).map_err(|e| e.to_string())?;
+        let mut written: Vec<(&std::path::PathBuf, &String)> = Vec::new();
+        for (path, original, next) in &planned {
+            if let Err(error) = std::fs::write(path, next) {
+                // Mirror `apply`: never leave earlier files half-patched.
+                for (written_path, written_original) in written.iter().rev() {
+                    let _ = std::fs::write(written_path, written_original);
+                }
+                return Err(error.to_string());
+            }
+            written.push((path, original));
         }
     }
     Ok(PatchResult {
@@ -432,5 +451,14 @@ mod tests {
         let patch = "--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-nope\n+x\n";
         let files = parse(patch).unwrap();
         assert!(apply_hunks(original, &files[0]).is_err());
+    }
+
+    #[test]
+    fn diff_preview_carries_hunk_headers() {
+        let preview = diff_preview("file.txt", "one\ntwo\n", "one\nTWO\n");
+        assert!(preview.contains("--- a/file.txt"), "{preview}");
+        assert!(preview.contains("@@ -1,2 +1,2 @@"), "{preview}");
+        assert!(preview.contains("-two"), "{preview}");
+        assert!(preview.contains("+TWO"), "{preview}");
     }
 }

@@ -88,11 +88,11 @@ struct JwtClaims {
     exp: i64,
 }
 
-fn unix_now() -> i64 {
+fn unix_now() -> Result<i64, String> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_secs() as i64)
-        .unwrap_or(0)
+        .map_err(|_| "the system clock is set before 1970".to_string())
 }
 
 fn setting_key(provider_id: &str) -> String {
@@ -100,9 +100,24 @@ fn setting_key(provider_id: &str) -> String {
 }
 
 pub fn config_path(app_data_dir: &Path, provider_id: &str) -> PathBuf {
-    app_data_dir
-        .join("vertex")
-        .join(format!("{provider_id}.json"))
+    // Provider ids are app-generated UUIDs, but never trust them in a file name:
+    // separators, `..` and absolute paths would escape the vertex directory.
+    let safe: String = provider_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = if safe.is_empty() {
+        "vertex".to_string()
+    } else {
+        safe
+    };
+    app_data_dir.join("vertex").join(format!("{safe}.json"))
 }
 
 pub fn load_config(conn: &rusqlite::Connection, provider_id: &str) -> Option<VertexConfig> {
@@ -224,7 +239,14 @@ pub fn view(config: &VertexConfig) -> VertexConfigView {
 
 pub fn remove(conn: &rusqlite::Connection, app_data_dir: &Path, provider_id: &str) {
     if let Some(config) = load_config(conn, provider_id) {
-        let _ = std::fs::remove_file(config.service_account_file);
+        // Only delete the key file we recorded for this provider, never an
+        // arbitrary path that ended up in the settings JSON.
+        let recorded = PathBuf::from(&config.service_account_file);
+        if recorded == config_path(app_data_dir, provider_id)
+            || recorded.starts_with(app_data_dir.join("vertex"))
+        {
+            let _ = std::fs::remove_file(recorded);
+        }
     }
     let _ = std::fs::remove_file(config_path(app_data_dir, provider_id));
     let _ = conn.execute(
@@ -234,13 +256,15 @@ pub fn remove(conn: &rusqlite::Connection, app_data_dir: &Path, provider_id: &st
 }
 
 fn build_jwt(account: &ServiceAccount) -> Result<String, String> {
-    let now = unix_now();
+    let now = unix_now()?;
     let claims = JwtClaims {
         iss: account.client_email.clone(),
         scope: CLOUD_PLATFORM_SCOPE.to_string(),
         aud: account.token_uri.clone(),
-        iat: now,
-        exp: now + 3600,
+        iat: now - 60,
+        // Leave a margin: a local clock slightly ahead of Google's makes an
+        // exact 3600s assertion invalid.
+        exp: now + 3300,
     };
     let key = jsonwebtoken::EncodingKey::from_rsa_pem(account.private_key.as_bytes())
         .map_err(|e| format!("invalid private key in the service account JSON: {e}"))?;
@@ -296,7 +320,7 @@ pub async fn access_token(
     config: &VertexConfig,
     force: bool,
 ) -> Result<String, String> {
-    let now = unix_now();
+    let now = unix_now()?;
     if !force {
         if let Ok(map) = cache.lock() {
             if let Some(cached) = map.get(provider_id) {
@@ -329,6 +353,18 @@ pub fn stream_url(config: &VertexConfig, model: &str) -> String {
         .unwrap_or(model);
     format!(
         "https://{}-aiplatform.googleapis.com/v1/projects/{}/locations/{}/publishers/google/models/{}:streamGenerateContent?alt=sse",
+        config.location, config.project, config.location, model
+    )
+}
+
+/// Vertex publisher endpoint for a non-streaming Gemini call.
+pub fn generate_url(config: &VertexConfig, model: &str) -> String {
+    let model = model.trim().trim_start_matches("models/");
+    let model = model
+        .strip_prefix("publishers/google/models/")
+        .unwrap_or(model);
+    format!(
+        "https://{}-aiplatform.googleapis.com/v1/projects/{}/locations/{}/publishers/google/models/{}:generateContent",
         config.location, config.project, config.location, model
     )
 }

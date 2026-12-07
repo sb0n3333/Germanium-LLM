@@ -13,6 +13,8 @@
 
   "chat.emptyTitle": "Start a conversation",
   "chat.emptyHint": "Create a new chat, pick a provider and a model, then say hello.",
+  "chat.emptyReply": "(no text reply)",
+  "chat.phase.verify": "Running verification…",
   "chat.placeholder": "Send a message…",
   "chat.placeholderDisabled": "Select a provider and model to start",
   "chat.send": "Send",
@@ -506,6 +508,7 @@
   "chat.edit": "Edit",
   "chat.editCancel": "Close editor",
   "chat.editSend": "Send",
+  "chat.removeAttachment": "Remove attachment",
   "chat.editBranch": "New version",
   "chat.editFork": "New chat fork",
   "chat.editActionHint": "What to do with the edited message",

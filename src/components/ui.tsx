@@ -1,4 +1,5 @@
 import {
+  Children,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
@@ -124,6 +125,8 @@ export function Select({
   const [width, setWidth] = useState<number | null>(null);
   const [label, setLabel] = useState("");
 
+  const optionCount = Children.count(children);
+
   useLayoutEffect(() => {
     if (!autoWidth) return;
     const el = ref.current;
@@ -160,7 +163,7 @@ export function Select({
       cancelled = true;
       window.removeEventListener("resize", update);
     };
-  }, [autoWidth, minWidth, maxWidth, props.value, children]);
+  }, [autoWidth, minWidth, maxWidth, props.value, optionCount]);
 
   const { title, ...rest } = props;
 

@@ -13,6 +13,8 @@
 
   "chat.emptyTitle": "Начните разговор",
   "chat.emptyHint": "Создайте новый чат, выберите провайдера и модель, затем напишите сообщение.",
+  "chat.emptyReply": "(ответ без текста)",
+  "chat.phase.verify": "Проверка проекта…",
   "chat.placeholder": "Напишите сообщение…",
   "chat.placeholderDisabled": "Выберите провайдера и модель",
   "chat.send": "Отправить",
@@ -506,6 +508,7 @@
   "chat.edit": "Редактировать",
   "chat.editCancel": "Закрыть редактор",
   "chat.editSend": "Отправить",
+  "chat.removeAttachment": "Удалить вложение",
   "chat.editBranch": "Новая версия",
   "chat.editFork": "Форк в новый чат",
   "chat.editActionHint": "Что сделать с отредактированным сообщением",

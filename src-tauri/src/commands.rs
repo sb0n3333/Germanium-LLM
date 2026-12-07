@@ -692,6 +692,14 @@ pub fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(),
     with_db(&state, |c| {
         c.execute("DELETE FROM messages WHERE conversation_id = ?1", params![id])?;
         c.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        // Per-chat settings rows would otherwise stay behind forever.
+        crate::plan::delete_for_conversation(c, &id);
+        for prefix in ["verify.command.", "workspace.", "opencode.resume."] {
+            c.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![format!("{prefix}{id}")],
+            )?;
+        }
         Ok(())
     })
 }
@@ -1583,7 +1591,21 @@ pub async fn compact_conversation(
         }
         transcript.push_str(text.trim());
     }
-    let transcript: String = transcript.chars().take(800_000).collect();
+    // Keep the *recent* half: the summary's "open questions / next steps" come
+    // from the latest turns, so trimming from the front would drop exactly what
+    // matters and describe a stale prefix instead.
+    let transcript: String = if transcript.chars().count() > 800_000 {
+        transcript
+            .chars()
+            .rev()
+            .take(800_000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect()
+    } else {
+        transcript
+    };
 
     let summary = complete::complete(
         &state,

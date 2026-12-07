@@ -297,14 +297,17 @@ async fn index_text(
         return Err("embedding response mismatch".to_string());
     }
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    conn.execute(
+    // Delete + reinsert must be atomic: a failure halfway would leave the
+    // source wiped or half-indexed after its embeddings were already paid for.
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "DELETE FROM knowledge_chunks WHERE base_id = ?1 AND source = ?2",
         params![base_id, source],
     )
     .map_err(|e| e.to_string())?;
     let now = db::now();
     for (index, (content, vector)) in chunks.iter().zip(vectors.iter()).enumerate() {
-        conn.execute(
+        tx.execute(
             "INSERT INTO knowledge_chunks
                 (id, base_id, source, chunk_index, content, embedding, dims, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -321,11 +324,12 @@ async fn index_text(
         )
         .map_err(|e| e.to_string())?;
     }
-    conn.execute(
+    tx.execute(
         "UPDATE knowledge_bases SET updated_at = ?1 WHERE id = ?2",
         params![now, base_id],
     )
     .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(chunks.len())
 }
 

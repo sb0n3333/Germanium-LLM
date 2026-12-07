@@ -167,6 +167,8 @@ type Streaming = {
   /// Wall-clock start of the reasoning phase, used for the live timer.
   reasoningStartedAt: number | null;
   reasoningMs: number | null;
+  /// Non-tool phase shown while the backend works (e.g. "verify").
+  phase: string | null;
   reloadOnDone?: boolean;
 };
 
@@ -232,6 +234,7 @@ type Store = {
   globalPrompt: string;
   editingId: string | null;
   editDrafts: Record<string, string>;
+  editAttachments: Record<string, Attachment[]>;
 
   profile: { name: string; avatar: string | null };
   setProfileName: (name: string) => void;
@@ -370,9 +373,11 @@ type Store = {
     messageId: string,
     content: string,
     action: "branch" | "fork",
+    attachments: Attachment[],
   ) => Promise<void>;
   startEditing: (messageId: string, content: string) => void;
   setEditDraft: (messageId: string, content: string) => void;
+  setEditAttachments: (messageId: string, attachments: Attachment[]) => void;
   cancelEditing: () => void;
   switchBranch: (messageId: string, direction: number) => Promise<void>;
   loadGlobalPrompt: () => Promise<void>;
@@ -384,6 +389,7 @@ type Store = {
   processQueue: () => void;
 
   appendDelta: (requestId: string, delta: string) => void;
+  setPhase: (requestId: string, phase: string) => void;
   appendReasoning: (requestId: string, delta: string) => void;
   setPendingTool: (tool: PendingTool | null) => void;
   confirmPendingTool: (decision: "allow" | "deny" | "session" | "project") => Promise<void>;
@@ -554,6 +560,13 @@ function loadUiScale(): number {
   return UI_SCALES.includes(raw) ? raw : 1;
 }
 
+function loadAeroBlur(): number {
+  const stored = localStorage.getItem("germanium.aeroBlur");
+  if (stored === null || stored.trim() === "") return 18;
+  const raw = Number(stored);
+  return Number.isFinite(raw) ? Math.min(40, Math.max(0, Math.round(raw))) : 18;
+}
+
 function loadProfile(): { name: string; avatar: string | null } {
   return {
     name: localStorage.getItem("germanium.profileName") ?? "",
@@ -574,6 +587,10 @@ function firstChatModel(models: Model[], providerId: string): string | null {
 
 const INITIAL_DOCK_TABS = loadDockTabs();
 const INITIAL_ACTIVE_DOCK_TAB = loadActiveDockTab(INITIAL_DOCK_TABS);
+
+/// Monotonic counter for message reloads. A slow `listMessages` from an older
+/// request must never overwrite a newer view (it would drop a fresh reply).
+let messagesEpoch = 0;
 
 export const useStore = create<Store>((set, get) => ({
   ready: false,
@@ -637,12 +654,13 @@ export const useStore = create<Store>((set, get) => ({
   globalPrompt: "",
   editingId: null,
   editDrafts: {},
+  editAttachments: {},
 
   profile: loadProfile(),
 
   theme: loadTheme(),
   stylePack: loadStylePack(),
-  aeroBlur: Number(localStorage.getItem("germanium.aeroBlur")) || 18,
+  aeroBlur: loadAeroBlur(),
   aeroTint: localStorage.getItem("germanium.aeroTint") || "#7aa7d9",
   customTheme: loadCustomTheme(),
   sidebarWidth: loadSidebarWidth(),
@@ -992,14 +1010,16 @@ export const useStore = create<Store>((set, get) => ({
       set({ lastConversationId: id });
       void api.setLastConversation(id).catch(() => undefined);
     }
+    const epoch = ++messagesEpoch;
     try {
       const messages = await api.listMessages(id);
+      if (epoch !== messagesEpoch) return;
       if (get().activeId === id) {
         set({ messages });
         get().processQueue();
       }
     } catch (e) {
-      set({ error: String(e) });
+      if (epoch === messagesEpoch) set({ error: String(e) });
     }
   },
 
@@ -1020,9 +1040,10 @@ export const useStore = create<Store>((set, get) => ({
       const preset = assistantId
         ? assistants.find((item) => item.id === assistantId) ?? null
         : null;
-      if (preset?.providerId && preset.model) {
+      if (preset?.providerId) {
         providerId = preset.providerId;
-        model = preset.model;
+        model =
+          preset.model ?? firstChatModel(models, preset.providerId) ?? null;
       }
       const candidates = [
         chatDefault,
@@ -1096,9 +1117,12 @@ export const useStore = create<Store>((set, get) => ({
   removeConversation: async (id) => {
     try {
       await api.deleteConversation(id);
-      const { activeId, conversations } = get();
+      const { activeId, conversations, chatSettingsId } = get();
       const remaining = conversations.filter((c) => c.id !== id);
       set({ conversations: remaining });
+      // A dangling id leaves the settings modal invisible but "open", which
+      // keeps the embedded browser hidden forever.
+      if (chatSettingsId === id) set({ chatSettingsId: null });
       if (activeId === id) {
         set({ activeId: remaining[0]?.id ?? null, messages: [] });
         if (remaining[0]) await get().selectConversation(remaining[0].id);
@@ -1633,6 +1657,7 @@ export const useStore = create<Store>((set, get) => ({
         steps: [],
         reasoningStartedAt: null,
         reasoningMs: null,
+        phase: null,
       },
       error: null,
     }));
@@ -1651,12 +1676,13 @@ export const useStore = create<Store>((set, get) => ({
           s.streaming?.requestId === requestId ? null : s.streaming,
         error: String(e),
       }));
+      get().processQueue();
     }
   },
 
-  sendEditedMessage: async (messageId, content, action) => {
+  sendEditedMessage: async (messageId, content, action, attachments) => {
     const trimmed = content.trim();
-    if (!trimmed) return;
+    if (!trimmed && attachments.length === 0) return;
     const { activeId, messages, conversations, streaming, confirmMode } = get();
     if (!activeId || streaming) return;
     const message = messages.find((m) => m.id === messageId);
@@ -1670,9 +1696,12 @@ export const useStore = create<Store>((set, get) => ({
     const clearDraft = () =>
       set((s) => {
         const editDrafts = { ...s.editDrafts };
+        const editAttachments = { ...s.editAttachments };
         delete editDrafts[messageId];
+        delete editAttachments[messageId];
         return {
           editDrafts,
+          editAttachments,
           editingId: s.editingId === messageId ? null : s.editingId,
         };
       });
@@ -1692,7 +1721,7 @@ export const useStore = create<Store>((set, get) => ({
         const loaded = await api.listMessages(forked.id);
         if (get().activeId !== forked.id) return;
         set({ messages: loaded });
-        await get().sendMessage(trimmed, message.attachments);
+        await get().sendMessage(trimmed, attachments);
       } catch (e) {
         set({ error: String(e) });
       }
@@ -1709,7 +1738,7 @@ export const useStore = create<Store>((set, get) => ({
       role: "user",
       content: trimmed,
       thinking: null,
-      attachments: message.attachments,
+      attachments,
       inputTokens: null,
       outputTokens: null,
       durationMs: null,
@@ -1733,6 +1762,7 @@ export const useStore = create<Store>((set, get) => ({
         steps: [],
         reasoningStartedAt: null,
         reasoningMs: null,
+        phase: null,
         reloadOnDone: true,
       },
       error: null,
@@ -1743,7 +1773,7 @@ export const useStore = create<Store>((set, get) => ({
         activeId,
         trimmed,
         requestId,
-        message.attachments,
+        attachments,
         confirmMode,
         message.parentId,
       );
@@ -1761,18 +1791,34 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   startEditing: (messageId, content) => {
-    set((s) => ({
-      editingId: messageId,
-      editDrafts:
-        s.editDrafts[messageId] !== undefined
-          ? s.editDrafts
-          : { ...s.editDrafts, [messageId]: content },
-    }));
+    set((s) => {
+      const known = s.messages.find((m) => m.id === messageId);
+      return {
+        editingId: messageId,
+        editDrafts:
+          s.editDrafts[messageId] !== undefined
+            ? s.editDrafts
+            : { ...s.editDrafts, [messageId]: content },
+        editAttachments:
+          s.editAttachments[messageId] !== undefined
+            ? s.editAttachments
+            : {
+                ...s.editAttachments,
+                [messageId]: known?.attachments ?? [],
+              },
+      };
+    });
   },
 
   setEditDraft: (messageId, content) => {
     set((s) => ({
       editDrafts: { ...s.editDrafts, [messageId]: content },
+    }));
+  },
+
+  setEditAttachments: (messageId, attachments) => {
+    set((s) => ({
+      editAttachments: { ...s.editAttachments, [messageId]: attachments },
     }));
   },
 
@@ -1868,6 +1914,15 @@ export const useStore = create<Store>((set, get) => ({
     });
   },
 
+  setPhase: (requestId, phase) => {
+    set((s) => {
+      if (s.streaming?.requestId !== requestId) return {};
+      return {
+        streaming: { ...s.streaming, phase: phase.trim() ? phase : null },
+      };
+    });
+  },
+
   appendReasoning: (requestId, delta) => {
     set((s) => {
       if (s.streaming?.requestId !== requestId) return {};
@@ -1943,9 +1998,10 @@ export const useStore = create<Store>((set, get) => ({
     const id = targetId;
     void (async () => {
       if (id) {
+        const epoch = ++messagesEpoch;
         try {
           const loaded = await api.listMessages(id);
-          if (get().activeId === id) {
+          if (epoch === messagesEpoch && get().activeId === id) {
             set({ messages: loaded });
           }
         } catch {
@@ -1967,13 +2023,19 @@ export const useStore = create<Store>((set, get) => ({
       error,
     }));
     void get().refreshConversations();
+    // A failed turn must still drain the queue: otherwise queued messages sit
+    // in the composer forever with no way to make progress.
+    if (streaming?.requestId === requestId && streaming?.conversationId === get().activeId) {
+      get().processQueue();
+    }
     if (reload) {
       const id = streaming?.conversationId ?? get().activeId;
       if (id) {
         void (async () => {
+          const epoch = ++messagesEpoch;
           try {
             const loaded = await api.listMessages(id);
-            if (get().activeId === id) {
+            if (epoch === messagesEpoch && get().activeId === id) {
               set({ messages: loaded });
             }
           } catch {

@@ -16,6 +16,8 @@ use crate::state::AppState;
 
 const GLOBAL_ROOT: &str = "workspace.root";
 const LIST_LIMIT: usize = 4000;
+/// Hard cap on directory recursion so a pathological tree cannot exhaust the stack.
+const MAX_WALK_DEPTH: u32 = 32;
 const READ_LIMIT: usize = 4 * 1024 * 1024;
 const CONTENT_SCAN_LIMIT: u64 = 1024 * 1024;
 
@@ -256,6 +258,14 @@ fn walk(
             continue;
         }
         let is_dir = file_type.is_dir();
+        // A Windows directory junction is not a symlink, so it is walked by
+        // default and points anywhere on disk. Skip every reparse point.
+        if is_dir {
+            match entry.metadata() {
+                Ok(meta) if is_reparse_point(&meta) => continue,
+                _ => {}
+            }
+        }
         if is_dir && (is_skipped(&name) || name.starts_with('.')) {
             continue;
         }
@@ -281,8 +291,8 @@ fn walk(
 fn walk_files(root: &Path) -> Vec<PathBuf> {
     let rules = IgnoreRules::load(root);
     let mut out = Vec::new();
-    fn visit(root: &Path, dir: &Path, rules: &IgnoreRules, out: &mut Vec<PathBuf>) {
-        if out.len() >= LIST_LIMIT {
+    fn visit(root: &Path, dir: &Path, depth: u32, rules: &IgnoreRules, out: &mut Vec<PathBuf>) {
+        if out.len() >= LIST_LIMIT || depth == 0 {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -299,20 +309,38 @@ fn walk_files(root: &Path) -> Vec<PathBuf> {
             let path = entry.path();
             let relative = relative_path(root, &path);
             if file_type.is_dir() {
+                match entry.metadata() {
+                    Ok(meta) if is_reparse_point(&meta) => continue,
+                    _ => {}
+                }
                 if is_skipped(&name)
                     || name.starts_with('.')
                     || rules.ignored(&relative, true)
                 {
                     continue;
                 }
-                visit(root, &path, rules, out);
+                visit(root, &path, depth - 1, rules, out);
             } else if file_type.is_file() && !rules.ignored(&relative, false) {
                 out.push(path);
             }
         }
     }
-    visit(root, root, &rules, &mut out);
+    visit(root, root, MAX_WALK_DEPTH, &rules, &mut out);
     out
+}
+
+/// Windows directory junctions and mount points are reparse points but not
+/// symlinks, so `file_type().is_symlink()` misses them.
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 fn file_preview(line: &str) -> String {
@@ -522,8 +550,12 @@ pub fn workspace_set_root(
             if !canonical.is_dir() {
                 return Err(format!("'{}' is not a directory", canonical.display()));
             }
-            db::set_setting(&conn, &key, &canonical.to_string_lossy())
-                .map_err(|e| e.to_string())?;
+            db::set_setting(
+                &conn,
+                &key,
+                &crate::host::display_path(&canonical.to_string_lossy()),
+            )
+            .map_err(|e| e.to_string())?;
         }
         None => {
             conn.execute("DELETE FROM settings WHERE key = ?1", [&key])

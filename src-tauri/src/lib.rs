@@ -47,13 +47,32 @@ pub fn run() {
             if pending.is_file() {
                 // A validated restore was staged by the previous session: keep
                 // the current file as a safety copy and swap in the backup.
+                // Never delete the live database before the replacement exists.
+                let backup = dir.join("germanium.db.pre-restore");
                 if db_path.is_file() {
-                    let _ = std::fs::copy(&db_path, dir.join("germanium.db.pre-restore"));
+                    std::fs::copy(&db_path, &backup)
+                        .map_err(|e| format!("cannot back up the current database: {e}"))?;
                 }
                 let _ = std::fs::remove_file(dir.join("germanium.db-wal"));
                 let _ = std::fs::remove_file(dir.join("germanium.db-shm"));
-                let _ = std::fs::remove_file(&db_path);
-                std::fs::rename(&pending, &db_path)?;
+
+                let aside = dir.join("germanium.db.old");
+                let _ = std::fs::remove_file(&aside);
+                if db_path.is_file() {
+                    std::fs::rename(&db_path, &aside)
+                        .map_err(|e| format!("cannot move the current database: {e}"))?;
+                }
+                match std::fs::rename(&pending, &db_path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&aside);
+                    }
+                    Err(error) => {
+                        if aside.is_file() {
+                            let _ = std::fs::rename(&aside, &db_path);
+                        }
+                        return Err(error.into());
+                    }
+                }
             }
             let conn = rusqlite::Connection::open(db_path)?;
             db::init(&conn)?;

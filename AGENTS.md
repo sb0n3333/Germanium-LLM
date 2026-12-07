@@ -1,4 +1,4 @@
-﻿# AGENTS.md
+# AGENTS.md
 
 Project context for AI coding agents working on Germanium. Keep this file in sync with the architecture and release process.
 
@@ -193,7 +193,7 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.1.4)
+## Current state (0.2.1.6)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
@@ -206,6 +206,8 @@ Release history:
 - **0.2.1.2** added Classic/Stepwise tool execution modes and SSE stream idle timeouts for all three adapters.
 - **0.2.1.3 / RC2** added the experimental OpenCode-Variant mode, Aero glass, minimize-to-tray and folder drag & drop.
 - **0.2.1.4** added explicit reasoning-off handling, LSP `didChange`, the automatic verify/retry loop, go-to-line, Git branch/diff/stage-all UI, granular session/project permissions, OpenCode resume, `.gitignore`-aware listing with a polling watcher, WSL workspace selection and screenshot vision analysis.
+- **0.2.1.5** was a reliability pass: agent turns always end with text (final tools-disabled request), tool-call arguments are normalised before replay, streaming has separate idle timeouts, tool output is capped by the model context window, and import/restore/backup/checkpoint/junction/symlink data-safety holes were closed.
+- **0.2.1.6** lets the inline editor add and remove attachments, counts only text characters in the 500,000-character attachment hint, adds the tools-disabled final answer to the Anthropic and Gemini adapters, and validates the dialog text-file helpers.
 
 Tool execution modes in `tools.rs`:
 - `classic` вЂ” one streaming request, in-memory tool loop, 45 s idle / 300 s per tool.
@@ -216,10 +218,10 @@ Tool execution modes in `tools.rs`:
 
 | Version | Scope |
 |---------|-------|
-| **0.2.1** | Agent Workspace + UI refinements, LSP, tool modes, Aero glass, tray, folder drag & drop, permissions, watcher (shipped through 0.2.1.4) |
+| **0.2.1** | Agent Workspace + UI refinements, LSP, tool modes, Aero glass, tray, folder drag & drop, permissions, watcher (shipped through 0.2.1.6) |
 | **0.2.2** | Android build (universal APK/AAB), Android SDK 25+ (planned) |
 
-### Still experimental in 0.2.1.4
+### Still experimental in 0.2.1.6
 
 - OpenCode-Variant has no parallel tool fibers and no Anthropic/Gemini path; it does resume from a persisted transcript after a restart.
 - Filesystem watching is a 5-second poll in the Files tab, not a native watcher.

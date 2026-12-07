@@ -66,19 +66,39 @@ pub struct McpToolInfo {
 /// Turn a free-form server/tool name into a stable tool-name fragment.
 pub fn sanitize_name(value: &str) -> String {
     let mut out = String::new();
+    let mut lossy = false;
     for ch in value.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' {
+            out.push(ch);
+        } else if ch.is_ascii_uppercase() {
             out.push(ch.to_ascii_lowercase());
+            lossy = true;
         } else {
             out.push('_');
+            lossy = true;
         }
     }
     let trimmed = out.trim_matches('_').to_string();
-    if trimmed.is_empty() {
+    let mut name = if trimmed.is_empty() {
         "item".to_string()
     } else {
         trimmed
+    };
+    // Sanitising is lossy ("a-b" and "a.b" both become "a_b"), so add a short
+    // stable suffix when characters were folded. Without it two different
+    // tools can end up with the same exposed name and call each other's code.
+    if lossy {
+        name.push('_');
+        name.push_str(&short_hash(value));
     }
+    name
+}
+
+fn short_hash(value: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    format!("{:04x}", hasher.finish() & 0xffff)
 }
 
 pub fn exposed_tool_name(server: &str, tool: &str) -> String {
@@ -99,8 +119,11 @@ pub fn load(conn: &Connection) -> Vec<McpServerConfig> {
 pub fn load_with_secrets(conn: &Connection) -> Vec<McpServerConfig> {
     let mut servers = load(conn);
     for server in &mut servers {
-        if server.headers.is_empty() {
-            server.headers = state::get_mcp_headers(&server_key(server));
+        // Inline headers win, but stored secrets must still be merged in:
+        // previously one inline header silently dropped the keyring ones.
+        let stored = state::get_mcp_headers(&server_key(server));
+        for (name, value) in stored {
+            server.headers.entry(name).or_insert(value);
         }
     }
     servers
@@ -326,7 +349,13 @@ impl McpClient {
             return Err("MCP SSE server has an empty URL".to_string());
         }
         let label = server_label(config);
-        let mut request = client
+        // The SSE GET is a long-lived stream: a total request timeout would
+        // kill the session after two minutes. Only bound the connect phase.
+        let sse_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("{label}: MCP SSE client failed: {e}"))?;
+        let mut request = sse_client
             .get(config.url.trim())
             .header("accept", "text/event-stream")
             .header("cache-control", "no-cache");
@@ -408,7 +437,7 @@ impl McpClient {
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": { "name": "Germanium", "version": "0.1.7" }
+                "clientInfo": { "name": "Germanium", "version": crate::state::APP_VERSION }
             }),
         )
         .await?;
@@ -532,12 +561,25 @@ impl McpClient {
     }
 
     pub async fn list_tools(&mut self) -> Result<Vec<Value>, String> {
-        let result = self.request("tools/list", json!({})).await?;
-        Ok(result
-            .get("tools")
-            .and_then(|tools| tools.as_array())
-            .cloned()
-            .unwrap_or_default())
+        let mut tools: Vec<Value> = Vec::new();
+        let mut cursor: Option<String> = None;
+        // Servers paginate the tool list; without following nextCursor the
+        // agent silently loses every tool after the first page.
+        for _ in 0..50 {
+            let params = match &cursor {
+                Some(value) => json!({ "cursor": value }),
+                None => json!({}),
+            };
+            let result = self.request("tools/list", params).await?;
+            if let Some(items) = result.get("tools").and_then(|tools| tools.as_array()) {
+                tools.extend(items.iter().cloned());
+            }
+            match result.get("nextCursor").and_then(|value| value.as_str()) {
+                Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
+                _ => break,
+            }
+        }
+        Ok(tools)
     }
 
     pub async fn call_tool(&mut self, name: &str, arguments: &Value) -> Result<String, String> {
@@ -560,11 +602,31 @@ impl McpClient {
                             text.push_str(part);
                         }
                     }
+                    Some("image") | Some("audio") => {
+                        // Never inline base64: it would flood the context.
+                        let mime = item
+                            .get("mimeType")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("binary");
+                        let bytes = item
+                            .get("data")
+                            .and_then(|value| value.as_str())
+                            .map(|value| value.len().saturating_mul(3) / 4)
+                            .unwrap_or(0);
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&format!(
+                            "[{} content omitted: {} ({bytes} bytes)]",
+                            item.get("type").and_then(|t| t.as_str()).unwrap_or("binary"),
+                            mime
+                        ));
+                    }
                     _ => {
                         if !text.is_empty() {
                             text.push('\n');
                         }
-                        text.push_str(&item.to_string());
+                        text.push_str(&item.to_string().chars().take(2000).collect::<String>());
                     }
                 }
             }
@@ -627,6 +689,11 @@ async fn await_response(
 }
 
 fn response_result(value: Value, label: &str) -> Result<Value, String> {
+    if value.get("method").is_some() {
+        return Err(format!(
+            "{label}: the server sent a notification instead of a response"
+        ));
+    }
     if let Some(error) = value.get("error") {
         let message = error
             .get("message")
@@ -653,8 +720,28 @@ fn forget_pending(pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>, id
     }
 }
 
+/// JSON-RPC ids can be numbers or numeric strings; match both.
+fn json_id(value: &Value) -> Option<u64> {
+    match value.get("id") {
+        Some(Value::Number(number)) => number.as_u64(),
+        Some(Value::String(text)) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 fn dispatch_response(pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>, value: Value) {
-    if let Some(id) = value.get("id").and_then(|v| v.as_u64()) {
+    // A server-to-client request (ping, sampling) also carries an id. Matching
+    // it would hijack a pending call's oneshot and desync the session.
+    if value.get("method").is_some() {
+        return;
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            dispatch_response(pending, item.clone());
+        }
+        return;
+    }
+    if let Some(id) = json_id(&value) {
         let sender = pending
             .lock()
             .ok()
@@ -722,7 +809,10 @@ async fn read_http_response(
             .map_err(|e| format!("{label}: invalid MCP response: {e}"))?;
         if let Some(items) = value.as_array() {
             for item in items {
-                if item.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                if item.get("method").is_some() {
+                    continue;
+                }
+                if json_id(item) == Some(id) {
                     return response_result(item.clone(), label);
                 }
             }
@@ -744,7 +834,7 @@ async fn read_http_response(
             let Ok(value) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
-            if value.get("id").and_then(|v| v.as_u64()) == Some(id) {
+            if value.get("method").is_none() && json_id(&value) == Some(id) {
                 return response_result(value, label);
             }
         }
@@ -848,4 +938,42 @@ pub async fn test_mcp_server(server: McpServerConfig) -> Result<McpServerTestRes
         .filter_map(|tool| build_tool_info(&key, &label, tool))
         .collect();
     Ok(McpServerTestResult { tools })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitized_names_do_not_collide() {
+        let names = [
+            "a-b",
+            "a.b",
+            "a b",
+            "fooBar",
+            "foobar",
+            "textDocument/hover",
+            "text_document_hover",
+        ];
+        let mut sanitized: Vec<String> = names.iter().map(|n| sanitize_name(n)).collect();
+        sanitized.sort();
+        let before = sanitized.len();
+        sanitized.dedup();
+        assert_eq!(before, sanitized.len(), "collision in {sanitized:?}");
+    }
+
+    #[test]
+    fn already_clean_names_are_unchanged() {
+        assert_eq!(sanitize_name("read_file"), "read_file");
+        assert_eq!(sanitize_name("__weird__"), "weird");
+        assert!(sanitize_name("").starts_with("item"));
+        assert!(sanitize_name("!!!").starts_with("item"));
+    }
+
+    #[test]
+    fn exposed_name_has_two_separators() {
+        let name = exposed_tool_name("my-server", "read_file");
+        let parts: Vec<&str> = name.split("__").collect();
+        assert_eq!(parts.len(), 3, "{name}");
+    }
 }

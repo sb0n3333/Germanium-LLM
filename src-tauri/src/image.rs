@@ -47,6 +47,9 @@ pub async fn generate_image(
         "prompt": prompt,
         "size": size,
         "n": 1,
+        // DALL·E 3 and most compatible gateways default to a URL; ask for
+        // base64 explicitly and fall back to downloading the URL below.
+        "response_format": "b64_json",
     });
 
     let mut request = client
@@ -75,13 +78,40 @@ pub async fn generate_image(
     })?;
 
     let item = &value["data"][0];
-    let b64_json = item["b64_json"]
+    if let Some(b64_json) = item["b64_json"]
         .as_str()
         .or_else(|| item["b64"].as_str())
-        .ok_or_else(|| "provider returned no image data".to_string())?;
+    {
+        return Ok(GeneratedImage {
+            b64_json: b64_json.to_string(),
+            revised_prompt: item["revised_prompt"].as_str().map(|s| s.to_string()),
+        });
+    }
 
-    Ok(GeneratedImage {
-        b64_json: b64_json.to_string(),
-        revised_prompt: item["revised_prompt"].as_str().map(|s| s.to_string()),
-    })
+    // Some gateways ignore `response_format` and return a URL instead.
+    if let Some(url) = item["url"].as_str().filter(|url| url.starts_with("http")) {
+        let response = client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| format!("could not download the generated image: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "could not download the generated image: HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| format!("could not read the generated image: {e}"))?;
+        use base64::Engine as _;
+        return Ok(GeneratedImage {
+            b64_json: base64::engine::general_purpose::STANDARD.encode(bytes),
+            revised_prompt: item["revised_prompt"].as_str().map(|s| s.to_string()),
+        });
+    }
+
+    Err("provider returned no image data".to_string())
 }

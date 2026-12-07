@@ -33,6 +33,31 @@ pub fn is_ready(provider: &str, has_key: bool, searxng_url: &str) -> bool {
     }
 }
 
+/// Read a response body without buffering an unbounded page in memory.
+async fn body_text_limited(response: reqwest::Response, limit: usize) -> String {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut response = response;
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if buffer.len() + chunk.len() > limit {
+            let room = limit.saturating_sub(buffer.len());
+            buffer.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+/// SearXNG instances expose `/search`; accept a configured URL with or without it.
+fn searxng_search_url(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.ends_with("/search") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/search")
+    }
+}
+
 pub async fn web_search(
     client: &reqwest::Client,
     provider: &str,
@@ -44,8 +69,11 @@ pub async fn web_search(
     if !is_keyless(provider) && key.trim().is_empty() {
         return Err("search API key is not configured".to_string());
     }
+    if provider == "yandex" && yandex_folder.trim().is_empty() {
+        return Err("Yandex folder id is not configured".to_string());
+    }
 
-    match provider {
+    let results = match provider {
         "duckduckgo" => duckduckgo(client, query).await,
         "bing" => bing(client, query).await,
         "yandex" => yandex(client, key, yandex_folder, query).await,
@@ -57,7 +85,14 @@ pub async fn web_search(
         "brave" => brave(client, key, query).await,
         "serper" => serper(client, key, query).await,
         other => Err(format!("unknown search provider: {other}")),
-    }
+    }?;
+
+    // Backends regularly return the same page from several result slots.
+    let mut seen = std::collections::HashSet::new();
+    Ok(results
+        .into_iter()
+        .filter(|result| seen.insert(result.url.trim_end_matches('/').to_lowercase()))
+        .collect())
 }
 
 fn clean(text: String) -> String {
@@ -66,6 +101,16 @@ fn clean(text: String) -> String {
 
 fn text_of(el: &scraper::ElementRef) -> String {
     clean(el.text().collect::<Vec<_>>().join(" "))
+}
+
+/// Strip HTML markup that RSS/Atom descriptions often embed.
+fn plain_text(html: &str) -> String {
+    if html.contains('<') {
+        let doc = Html::parse_fragment(html);
+        clean(doc.root_element().text().collect::<Vec<_>>().join(" "))
+    } else {
+        clean(html.to_string())
+    }
 }
 
 fn ddg_real_url(href: &str) -> String {
@@ -106,7 +151,7 @@ async fn duckduckgo_direct(
         .map_err(|e| format!("DuckDuckGo request failed: {e}"))?;
 
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = body_text_limited(response, 2 * 1024 * 1024).await;
 
     if !status.is_success() {
         return Err(format!("DuckDuckGo HTTP {}", status.as_u16()));
@@ -256,7 +301,7 @@ async fn bing_rss(
         .map_err(|e| format!("Bing request failed: {e}"))?;
 
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = body_text_limited(response, 2 * 1024 * 1024).await;
     if !status.is_success() {
         return Err(format!("Bing HTTP {}", status.as_u16()));
     }
@@ -335,7 +380,7 @@ fn parse_rss(xml: &str, limit: usize) -> Vec<SearchResult> {
                             results.push(SearchResult {
                                 title,
                                 url,
-                                snippet: clean(description.clone()),
+                                snippet: plain_text(&description),
                             });
                             if results.len() >= limit {
                                 break;
@@ -368,7 +413,7 @@ async fn searxng(
     let base = base.trim_end_matches('/');
 
     let response = client
-        .get(format!("{base}/search"))
+        .get(searxng_search_url(base))
         .timeout(std::time::Duration::from_secs(25))
         .query(&[("q", query), ("format", "json")])
         .header("Accept", "application/json, text/html")
@@ -377,12 +422,14 @@ async fn searxng(
         .map_err(|e| format!("search request failed: {e}"))?;
 
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = body_text_limited(response, 2 * 1024 * 1024).await;
     if !status.is_success() {
         return Err(format!("SearXNG HTTP {}", status.as_u16()));
     }
 
-    // Prefer the JSON API when the instance allows it.
+    // Prefer the JSON API when the instance allows it. An empty `results`
+    // array usually means the instance rejected the JSON format, so fall
+    // through to the HTML parser instead of reporting "nothing found".
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
         let results = value["results"]
             .as_array()
@@ -403,7 +450,9 @@ async fn searxng(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        return Ok(results);
+        if !results.is_empty() {
+            return Ok(results);
+        }
     }
 
     // Fall back to parsing the HTML page.
@@ -780,4 +829,51 @@ pub fn results_to_text(results: &[SearchResult]) -> String {
         .map(|(i, r)| format!("{}. {}\n{}\n{}", i + 1, r.title, r.url, r.snippet))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn searxng_url_is_not_doubled() {
+        assert_eq!(
+            searxng_search_url("https://searx.example"),
+            "https://searx.example/search"
+        );
+        assert_eq!(
+            searxng_search_url("https://searx.example/"),
+            "https://searx.example/search"
+        );
+        assert_eq!(
+            searxng_search_url("https://searx.example/search"),
+            "https://searx.example/search"
+        );
+        assert_eq!(
+            searxng_search_url("https://searx.example/search/"),
+            "https://searx.example/search"
+        );
+        assert_eq!(
+            searxng_search_url("https://searx.example/instance/search"),
+            "https://searx.example/instance/search"
+        );
+    }
+
+    #[test]
+    fn rss_description_markup_is_stripped() {
+        assert_eq!(plain_text("a <b>bold</b> move"), "a bold move");
+        assert_eq!(plain_text("plain text"), "plain text");
+        assert_eq!(plain_text("<a href=\"x\">link</a> tail"), "link tail");
+    }
+
+    #[test]
+    fn yandex_needs_a_folder_id() {
+        // No API call: `web_search` fails before touching the network.
+        let client = reqwest::Client::new();
+        let result = tauri::async_runtime::block_on(web_search(
+            &client, "yandex", "key", "", "", "query",
+        ));
+        let error = result.err().unwrap_or_default();
+        assert!(error.contains("folder id"), "unexpected error: {error}");
+    }
 }

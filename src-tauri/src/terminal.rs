@@ -66,8 +66,12 @@ pub async fn terminal_run(command: String, cwd: Option<String>) -> Result<Termin
         return Err("terminal: empty command".to_string());
     }
 
-    if let Some(rest) = trimmed.strip_prefix("cd ") {
-        let target = rest.trim().trim_matches('"');
+    // `cd` followed by whitespace (space or tab); a bare `cd` is left to the shell.
+    let cd_target = trimmed
+        .strip_prefix("cd")
+        .filter(|rest| !rest.is_empty() && rest.starts_with(char::is_whitespace))
+        .map(|rest| rest.trim().trim_matches('"'));
+    if let Some(target) = cd_target {
         if target.is_empty() {
             return Err("cd: missing directory".to_string());
         }
@@ -107,7 +111,8 @@ pub async fn terminal_run(command: String, cwd: Option<String>) -> Result<Termin
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
-    .env("NO_COLOR", "1");
+    .env("NO_COLOR", "1")
+    .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -163,6 +168,39 @@ struct PtyOutput {
     data: String,
 }
 
+/// Incremental UTF-8 decoder. A PTY read can end in the middle of a multi-byte
+/// character (a Cyrillic letter is 2 bytes), so the leftover bytes are kept and
+/// prepended to the next chunk instead of being replaced with U+FFFD.
+#[derive(Default)]
+struct Utf8Chunker {
+    carry: Vec<u8>,
+}
+
+impl Utf8Chunker {
+    fn push(&mut self, chunk: &[u8]) -> String {
+        let mut bytes = std::mem::take(&mut self.carry);
+        bytes.extend_from_slice(chunk);
+        match std::str::from_utf8(&bytes) {
+            Ok(valid) => valid.to_string(),
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                let text = String::from_utf8_lossy(&bytes[..valid_up_to]).into_owned();
+                let tail = bytes[valid_up_to..].to_vec();
+                // A 4-byte sequence is the longest valid UTF-8 char; anything
+                // longer can never be completed, so drop it instead of holding.
+                if tail.len() <= 4 && std::str::from_utf8(&tail).is_err() {
+                    self.carry = tail;
+                }
+                text
+            }
+        }
+    }
+
+    fn flush(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.carry)).into_owned()
+    }
+}
+
 #[tauri::command]
 pub fn pty_open(
     app: AppHandle,
@@ -184,7 +222,16 @@ pub fn pty_open(
         })
         .map_err(|e| e.to_string())?;
     let mut cmd = CommandBuilder::new("powershell.exe");
-    cmd.args(["-NoLogo", "-NoProfile"]);
+    // ConPTY inherits the OEM code page (cp866 on ru-RU), so Cyrillic paths and
+    // filenames would arrive as invalid UTF-8 and turn into mojibake. Force the
+    // whole session (input + output) to UTF-8 before handing it to the user.
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NoExit",
+        "-Command",
+        "chcp 65001 > $null; [Console]::InputEncoding = [Text.Encoding]::UTF8; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8",
+    ]);
     if let Some(dir) = cwd.filter(|value| !value.trim().is_empty()) {
         cmd.cwd(dir);
     }
@@ -197,20 +244,30 @@ pub fn pty_open(
     let app_handle = app.clone();
     std::thread::spawn(move || {
         let mut buffer = [0u8; 8192];
+        let mut decoder = Utf8Chunker::default();
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let data = decoder.push(&buffer[..n]);
+                    if data.is_empty() {
+                        continue;
+                    }
                     let _ = app_handle.emit(
                         "pty://output",
                         PtyOutput {
                             id: emit_id.clone(),
-                            data: String::from_utf8_lossy(&buffer[..n]).into_owned(),
+                            data,
                         },
                     );
                 }
                 Err(_) => break,
             }
+        }
+        // Flush a dangling partial sequence so no character is silently lost.
+        let rest = decoder.flush();
+        if !rest.is_empty() {
+            let _ = app_handle.emit("pty://output", PtyOutput { id: emit_id, data: rest });
         }
     });
 
@@ -285,18 +342,41 @@ mod pty_tests {
         let mut child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
-        let mut buffer = [0u8; 4096];
+
+        // Read on a worker thread: a blocking `read` on a ConPTY can wait
+        // forever, and libtest has no per-test timeout. Fail with a message
+        // instead of hanging the whole test binary (and the target lock).
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx
+                            .send(String::from_utf8_lossy(&buffer[..n]).to_string())
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
         let mut text = String::new();
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => {
-                    text.push_str(&String::from_utf8_lossy(&buffer[..n]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(chunk) => {
+                    text.push_str(&chunk);
                     if text.contains("PTYOK") {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         let _ = child.kill();

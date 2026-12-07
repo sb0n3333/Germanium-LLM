@@ -90,6 +90,8 @@ type DonePayload = {
   message: Message;
   cancelled: boolean;
 };
+type PhasePayload = { requestId: string; phase: string };
+
 type ErrorPayload = { requestId: string; error: string };
 type ReasoningPayload = { requestId: string; delta: string };
 type ToolRequestPayload = {
@@ -455,50 +457,72 @@ export default function App() {
     let cancelled = false;
 
     const attach = async () => {
-      const fns = await Promise.all([
-        listen<DeltaPayload>("chat://delta", (e) =>
-          useStore
-            .getState()
-            .appendDelta(e.payload.requestId, e.payload.delta),
-        ),
-        listen<ReasoningPayload>("chat://reasoning", (e) =>
-          useStore
-            .getState()
-            .appendReasoning(e.payload.requestId, e.payload.delta),
-        ),
-        listen<ToolRequestPayload>("chat://tool-request", (e) =>
-          useStore.getState().setPendingTool({
-            callId: e.payload.callId,
-            name: e.payload.name,
-            arguments: e.payload.arguments,
-          }),
-        ),
-        listen<ToolResultPayload>("chat://tool-result", (e) =>
-          useStore.getState().addToolStep(e.payload),
-        ),
-        listen<DonePayload>("chat://done", (e) =>
-          useStore
-            .getState()
-            .finishStream(
-              e.payload.requestId,
-              e.payload.message,
-              e.payload.cancelled,
-            ),
-        ),
-        listen<ErrorPayload>("chat://error", (e) =>
-          useStore
-            .getState()
-            .failStream(e.payload.requestId, e.payload.error),
-        ),
-      ]);
-      if (cancelled) {
-        fns.forEach((f) => f());
-      } else {
-        unlisten.push(...fns);
+      // Register one by one: a single rejection must not drop the listeners
+      // that already registered (they would never be removed on unmount).
+      const handlers: (() => Promise<UnlistenFn>)[] = [
+        () =>
+          listen<DeltaPayload>("chat://delta", (e) =>
+            useStore
+              .getState()
+              .appendDelta(e.payload.requestId, e.payload.delta),
+          ),
+        () =>
+          listen<ReasoningPayload>("chat://reasoning", (e) =>
+            useStore
+              .getState()
+              .appendReasoning(e.payload.requestId, e.payload.delta),
+          ),
+        () =>
+          listen<ToolRequestPayload>("chat://tool-request", (e) =>
+            useStore.getState().setPendingTool({
+              callId: e.payload.callId,
+              name: e.payload.name,
+              arguments: e.payload.arguments,
+            }),
+          ),
+        () =>
+          listen<ToolResultPayload>("chat://tool-result", (e) =>
+            useStore.getState().addToolStep(e.payload),
+          ),
+        () =>
+          listen<DonePayload>("chat://done", (e) =>
+            useStore
+              .getState()
+              .finishStream(
+                e.payload.requestId,
+                e.payload.message,
+                e.payload.cancelled,
+              ),
+          ),
+        () =>
+          listen<PhasePayload>("chat://phase", (e) =>
+            useStore.getState().setPhase(e.payload.requestId, e.payload.phase),
+          ),
+        () =>
+          listen<ErrorPayload>("chat://error", (e) =>
+            useStore
+              .getState()
+              .failStream(e.payload.requestId, e.payload.error),
+          ),
+      ];
+
+      for (const register of handlers) {
+        try {
+          const fn = await register();
+          if (cancelled) {
+            fn();
+          } else {
+            unlisten.push(fn);
+          }
+        } catch (error) {
+          console.error("failed to attach a chat listener", error);
+        }
       }
     };
 
-    void attach();
+    void attach().catch((error) =>
+      console.error("failed to attach chat listeners", error),
+    );
     return () => {
       cancelled = true;
       unlisten.forEach((f) => f());

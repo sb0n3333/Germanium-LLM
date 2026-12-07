@@ -85,7 +85,8 @@ pub async fn run_command(root: &PathBuf, command_text: &str) -> Result<VerifyRes
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
-    .env("NO_COLOR", "1");
+    .env("NO_COLOR", "1")
+    .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     let child = cmd.spawn().map_err(|e| format!("cannot start verification: {e}"))?;

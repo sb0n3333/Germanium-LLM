@@ -10,10 +10,17 @@ use crate::vertex;
 
 pub const KEYRING_SERVICE: &str = "com.sb0n3.germanium";
 
+/// Application version reported to providers and MCP servers.
+/// Keep in sync with Cargo.toml / tauri.conf.json on every release bump.
+pub const APP_VERSION: &str = "0.2.1.6";
+
 /// One in-flight tool approval. The metadata lets `confirm_tool` grant a
 /// durable session/project permission when the user picks “always”.
 pub struct PendingApproval {
     pub tx: tokio::sync::oneshot::Sender<bool>,
+    /// Request that asked for approval; used so cancelling one chat does not
+    /// deny approvals belonging to another.
+    pub request_id: String,
     pub conversation_id: String,
     pub tool: String,
 }
@@ -21,6 +28,10 @@ pub struct PendingApproval {
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub client: reqwest::Client,
+    /// Client for streaming requests: no total timeout, because a long agent
+    /// run would otherwise be aborted mid-answer. Idle timeouts live in the
+    /// adapters instead.
+    pub stream_client: reqwest::Client,
     pub cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub pending_tools: Arc<Mutex<HashMap<String, PendingApproval>>>,
     pub permissions: Arc<Mutex<HashMap<String, HashSet<String>>>>,
@@ -34,11 +45,16 @@ impl AppState {
         Self {
             db: Arc::new(Mutex::new(db)),
             client: reqwest::Client::builder()
-                .user_agent("Germanium/0.2.1.4")
+                .user_agent(format!("Germanium/{}", APP_VERSION))
                 .connect_timeout(Duration::from_secs(30))
                 .timeout(Duration::from_secs(600))
                 .build()
                 .expect("failed to build http client"),
+            stream_client: reqwest::Client::builder()
+                .user_agent(format!("Germanium/{}", APP_VERSION))
+                .connect_timeout(Duration::from_secs(30))
+                .build()
+                .expect("failed to build streaming http client"),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             pending_tools: Arc::new(Mutex::new(HashMap::new())),
             permissions: Arc::new(Mutex::new(HashMap::new())),
@@ -54,6 +70,7 @@ impl AppState {
         AppState {
             db: self.db.clone(),
             client: self.client.clone(),
+            stream_client: self.stream_client.clone(),
             cancellations: self.cancellations.clone(),
             pending_tools: self.pending_tools.clone(),
             permissions: self.permissions.clone(),

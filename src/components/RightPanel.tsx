@@ -114,17 +114,29 @@ export function DockShell({
     if (fullscreen) return;
     event.preventDefault();
     event.stopPropagation();
+    const handle = event.currentTarget as HTMLElement;
+    const pointerId = event.pointerId;
     const startX = event.clientX;
     const startWidth = width;
     const onMove = (moveEvent: PointerEvent) => {
       setWidth(startWidth - (moveEvent.clientX - startX));
     };
     const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", onUp);
+      handle.removeEventListener("pointercancel", onUp);
+      handle.removeEventListener("lostpointercapture", onUp);
+      if (handle.hasPointerCapture(pointerId)) {
+        handle.releasePointerCapture(pointerId);
+      }
     };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    // Capture the pointer: the native browser webview can otherwise swallow
+    // pointerup while the splitter is dragged over it.
+    handle.setPointerCapture(pointerId);
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", onUp);
+    handle.addEventListener("pointercancel", onUp);
+    handle.addEventListener("lostpointercapture", onUp);
   };
 
   const tabLabel = (tab: DockTab): string => {
@@ -888,6 +900,9 @@ const BROWSER_THEME_SCRIPT = `(() => {
 export function BrowserPanel({ tab }: { tab: DockTab }) {
   const { t } = useI18n();
   const updateTab = useStore((s) => s.updateDockTab);
+  // The app root is CSS-scaled, so getBoundingClientRect() returns
+  // post-transform pixels; the native child webview expects unscaled ones.
+  const uiScale = useStore((s) => s.uiScale);
   const label = browserLabel(tab.id);
   const hostRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -940,10 +955,10 @@ export function BrowserPanel({ tab }: { tab: DockTab }) {
     const rect = hostRef.current?.getBoundingClientRect();
     const bounds = rect
       ? {
-          x: rect.left,
-          y: rect.top,
-          width: rect.width,
-          height: rect.height,
+          x: rect.left / uiScale,
+          y: rect.top / uiScale,
+          width: rect.width / uiScale,
+          height: rect.height / uiScale,
         }
       : { x: 0, y: 0, width: 10, height: 10 };
     void api
@@ -977,10 +992,10 @@ export function BrowserPanel({ tab }: { tab: DockTab }) {
       const rect = el.getBoundingClientRect();
       void api
         .browserSetBounds(label, {
-          x: rect.left,
-          y: rect.top,
-          width: rect.width,
-          height: rect.height,
+          x: rect.left / uiScale,
+          y: rect.top / uiScale,
+          width: rect.width / uiScale,
+          height: rect.height / uiScale,
         })
         .catch(() => undefined);
     };
@@ -996,7 +1011,7 @@ export function BrowserPanel({ tab }: { tab: DockTab }) {
       observer.disconnect();
       window.removeEventListener("resize", schedule);
     };
-  }, [ready, label]);
+  }, [ready, label, uiScale]);
 
   useEffect(() => {
     if (!ready) return;
@@ -1970,6 +1985,9 @@ export function TerminalPanel({ tab }: { tab: DockTab }) {
     return () => {
       alive = false;
       if (unlisten) unlisten();
+      // Sessions live in AppState until closed; without this the shell keeps
+      // running after the tab is closed or switched away.
+      void api.ptyClose(id).catch(() => undefined);
     };
   }, [activeId, id]);
 
@@ -2052,6 +2070,25 @@ export function ProblemsPanel({ tab }: { tab: DockTab }) {
   const [language, setLanguage] = useState("rust");
   const [lspOn, setLspOn] = useState(false);
   const [lspDiags, setLspDiags] = useState<LspDiagnostic[]>([]);
+
+  // The server outlives the panel: derive the state instead of assuming it is
+  // off. Otherwise "Start" silently kills a running server and reopens files.
+  useEffect(() => {
+    if (!activeId) {
+      setLspOn(false);
+      return;
+    }
+    let alive = true;
+    void api
+      .lspStatus(activeId)
+      .then((running) => {
+        if (alive) setLspOn(running);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [activeId]);
 
   const refreshLsp = async () => {
     if (!activeId) return;

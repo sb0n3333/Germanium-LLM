@@ -88,8 +88,18 @@ fn decode_payload(data: &str) -> Result<Vec<u8>, String> {
         Some(index) => &data[index + 8..],
         None => data,
     };
+    let payload = payload.trim();
+    // Reject an oversized payload before allocating the decoded buffer:
+    // 4 base64 chars carry 3 bytes, so `len * 3 / 4` is a safe upper bound.
+    let estimated = payload.len().saturating_mul(3) / 4;
+    if estimated > MAX_FILE_BYTES + 1024 {
+        return Err(format!(
+            "File is too large: {} MB maximum",
+            MAX_FILE_BYTES / 1024 / 1024
+        ));
+    }
     base64::engine::general_purpose::STANDARD
-        .decode(payload.trim())
+        .decode(payload)
         .map_err(|error| format!("Invalid file data: {error}"))
 }
 
@@ -200,6 +210,10 @@ fn slide_number(name: &str) -> u32 {
 
 fn extract_xlsx(bytes: &[u8]) -> Result<(String, Option<usize>, Vec<String>), String> {
     use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
+
+    // Xlsx is a zip too: run the same entry/size guards the other formats get,
+    // otherwise a spreadsheet skips the zip-bomb limits entirely.
+    let _ = open_zip(bytes)?;
 
     let mut workbook: Xlsx<Cursor<&[u8]>> = open_workbook_from_rs(Cursor::new(bytes))
         .map_err(|error| format!("Cannot read spreadsheet: {error}"))?;

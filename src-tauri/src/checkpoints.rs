@@ -31,8 +31,29 @@ pub struct Checkpoint {
     pub files: Vec<CheckpointFile>,
 }
 
+/// Ids arrive from the renderer, so they must never contain path separators or
+/// `..`: `Path::join` with an absolute value would replace the base entirely.
+fn safe_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn conversation_dir(base: &Path, conversation_id: &str) -> PathBuf {
-    base.join("checkpoints").join(conversation_id)
+    if safe_segment(conversation_id) {
+        base.join("checkpoints").join(conversation_id)
+    } else {
+        base.join("checkpoints").join("invalid")
+    }
+}
+
+fn checkpoint_dir(base: &Path, conversation_id: &str, id: &str) -> Result<PathBuf, String> {
+    if !safe_segment(conversation_id) || !safe_segment(id) {
+        return Err("invalid checkpoint id".to_string());
+    }
+    Ok(conversation_dir(base, conversation_id).join(id))
 }
 
 fn now_millis() -> i64 {
@@ -158,7 +179,7 @@ pub fn restore(
     id: &str,
     relative: Option<&str>,
 ) -> Result<usize, String> {
-    let dir = conversation_dir(base, conversation_id).join(id);
+    let dir = checkpoint_dir(base, conversation_id, id)?;
     if !dir.is_dir() {
         return Err("checkpoint not found".to_string());
     }
@@ -169,6 +190,11 @@ pub fn restore(
             if file.relative != filter {
                 continue;
             }
+        }
+        // The manifest lives on disk; never let a crafted `backup` escape the
+        // checkpoint directory.
+        if file.backup.is_empty() || file.backup.contains(['/', '\\']) || file.backup.contains("..") {
+            return Err("invalid checkpoint entry".to_string());
         }
         let backup = std::fs::read(dir.join(&file.backup))
             .map_err(|e| format!("cannot read checkpoint file: {e}"))?;
@@ -183,7 +209,7 @@ pub fn restore(
 }
 
 pub fn delete(base: &Path, conversation_id: &str, id: &str) -> Result<(), String> {
-    let dir = conversation_dir(base, conversation_id).join(id);
+    let dir = checkpoint_dir(base, conversation_id, id)?;
     if dir.is_dir() {
         std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
     }
