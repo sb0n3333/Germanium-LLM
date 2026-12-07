@@ -2076,11 +2076,14 @@ impl StreamJob {
             "content": "Do not call any more tools. Reply to the user now with a short final \
                         answer: what you did, what the result is, and what is left to do."
         }));
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "stream": false,
             "messages": history,
         });
+        if self.model.to_lowercase().contains("omni") {
+            body["modalities"] = json!(["text"]);
+        }
         let mut request = self
             .client
             .post(&url)
@@ -4188,6 +4191,9 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             "messages": messages,
         });
         apply_openai_reasoning(&mut body, job.reasoning_effort.as_deref(), &job.base_url);
+        if job.model.to_lowercase().contains("omni") {
+            body["modalities"] = json!(["text"]);
+        }
         if tools_enabled {
             body["tools"] = definitions.clone();
             body["tool_choice"] = json!("auto");
@@ -4469,6 +4475,9 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             "messages": messages,
         });
         apply_openai_reasoning(&mut body, job.reasoning_effort.as_deref(), &job.base_url);
+        if job.model.to_lowercase().contains("omni") {
+            body["modalities"] = json!(["text"]);
+        }
         if let Some(temperature) = job.temperature {
             body["temperature"] = json!(temperature);
         }
