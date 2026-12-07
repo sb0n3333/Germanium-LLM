@@ -36,6 +36,100 @@ const SKIP_DIRS: &[&str] = &[
     "coverage",
 ];
 
+/// Minimal `.gitignore` support: root-level patterns, `!` negation, directory
+/// patterns and `*` / `?` / `**` wildcards. Nested ignore files are not loaded.
+struct IgnoreRules {
+    patterns: Vec<IgnorePattern>,
+}
+
+struct IgnorePattern {
+    text: String,
+    negated: bool,
+    dir_only: bool,
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    fn walk(pattern: &[char], text: &[char]) -> bool {
+        if pattern.is_empty() {
+            return text.is_empty();
+        }
+        if pattern[0] == '*' {
+            let double = pattern.get(1) == Some(&'*');
+            let rest = if double { &pattern[2..] } else { &pattern[1..] };
+            for index in 0..=text.len() {
+                if walk(rest, &text[index..]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if text.is_empty() {
+            return false;
+        }
+        if pattern[0] == '?' || pattern[0] == text[0] {
+            return walk(&pattern[1..], &text[1..]);
+        }
+        false
+    }
+    walk(
+        &pattern.chars().collect::<Vec<_>>(),
+        &text.chars().collect::<Vec<_>>(),
+    )
+}
+
+impl IgnoreRules {
+    fn load(root: &Path) -> Self {
+        let mut patterns = Vec::new();
+        if let Ok(raw) = std::fs::read_to_string(root.join(".gitignore")) {
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let (negated, rest) = match line.strip_prefix('!') {
+                    Some(value) => (true, value),
+                    None => (false, line),
+                };
+                let (dir_only, rest) = match rest.strip_suffix('/') {
+                    Some(value) => (true, value),
+                    None => (false, rest),
+                };
+                let text = rest.trim_start_matches('/').to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                patterns.push(IgnorePattern {
+                    text,
+                    negated,
+                    dir_only,
+                });
+            }
+        }
+        Self { patterns }
+    }
+
+    fn ignored(&self, relative: &str, is_dir: bool) -> bool {
+        let relative = relative.trim_start_matches('/');
+        let mut ignored = false;
+        for pattern in &self.patterns {
+            if pattern.dir_only && !is_dir {
+                continue;
+            }
+            let matched = if pattern.text.contains('/') {
+                glob_match(&pattern.text, relative)
+            } else {
+                relative
+                    .split('/')
+                    .any(|segment| glob_match(&pattern.text, segment))
+            };
+            if matched {
+                ignored = !pattern.negated;
+            }
+        }
+        ignored
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceInfo {
@@ -131,7 +225,13 @@ fn is_skipped(name: &str) -> bool {
     SKIP_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
-fn walk(root: &Path, dir: &Path, depth: u32, out: &mut Vec<WorkspaceEntry>) {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    depth: u32,
+    rules: &IgnoreRules,
+    out: &mut Vec<WorkspaceEntry>,
+) {
     if out.len() >= LIST_LIMIT {
         return;
     }
@@ -160,23 +260,28 @@ fn walk(root: &Path, dir: &Path, depth: u32, out: &mut Vec<WorkspaceEntry>) {
             continue;
         }
         let path = entry.path();
+        let relative = relative_path(root, &path);
+        if rules.ignored(&relative, is_dir) {
+            continue;
+        }
         let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
         out.push(WorkspaceEntry {
             name,
             path: path.to_string_lossy().into_owned(),
-            relative: relative_path(root, &path),
+            relative,
             is_dir,
             size,
         });
         if is_dir && depth > 1 {
-            walk(root, &path, depth - 1, out);
+            walk(root, &path, depth - 1, rules, out);
         }
     }
 }
 
 fn walk_files(root: &Path) -> Vec<PathBuf> {
+    let rules = IgnoreRules::load(root);
     let mut out = Vec::new();
-    fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
+    fn visit(root: &Path, dir: &Path, rules: &IgnoreRules, out: &mut Vec<PathBuf>) {
         if out.len() >= LIST_LIMIT {
             return;
         }
@@ -191,17 +296,22 @@ fn walk_files(root: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let relative = relative_path(root, &path);
             if file_type.is_dir() {
-                if is_skipped(&name) || name.starts_with('.') {
+                if is_skipped(&name)
+                    || name.starts_with('.')
+                    || rules.ignored(&relative, true)
+                {
                     continue;
                 }
-                visit(&entry.path(), out);
-            } else if file_type.is_file() {
-                out.push(entry.path());
+                visit(root, &path, rules, out);
+            } else if file_type.is_file() && !rules.ignored(&relative, false) {
+                out.push(path);
             }
         }
     }
-    visit(root, &mut out);
+    visit(root, root, &rules, &mut out);
     out
 }
 
@@ -226,7 +336,8 @@ pub fn list(
         None => root.clone(),
     };
     let mut out = Vec::new();
-    walk(&root, &dir, depth.clamp(1, 12), &mut out);
+    let rules = IgnoreRules::load(&root);
+    walk(&root, &dir, depth.clamp(1, 12), &rules, &mut out);
     Ok(out)
 }
 
@@ -245,7 +356,8 @@ pub fn search(
     let cap = limit.clamp(1, 400);
 
     let mut entries = Vec::new();
-    walk(&root, &root, 12, &mut entries);
+    let rules = IgnoreRules::load(&root);
+    walk(&root, &root, 12, &rules, &mut entries);
 
     let mut hits = Vec::new();
     for entry in entries {
@@ -390,8 +502,23 @@ pub fn workspace_set_root(
         .filter(|value| !value.is_empty())
     {
         Some(value) => {
-            let canonical = std::fs::canonicalize(value)
-                .map_err(|e| format!("cannot open '{}': {e}", value))?;
+            // A POSIX path such as /home/user/project is mapped to the
+            // configured WSL distro so Windows/WSL workspaces can be switched
+            // from the same field.
+            let mapped = if value.starts_with('/') {
+                let distro = db::get_setting(&conn, crate::sandbox::SANDBOX_DISTRO)
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| "Ubuntu".to_string());
+                format!(
+                    "\\\\wsl$\\{}\\{}",
+                    distro.trim(),
+                    value.trim_start_matches('/').replace('/', "\\")
+                )
+            } else {
+                value.to_string()
+            };
+            let canonical = std::fs::canonicalize(&mapped)
+                .map_err(|e| format!("cannot open '{}': {e}", mapped))?;
             if !canonical.is_dir() {
                 return Err(format!("'{}' is not a directory", canonical.display()));
             }
@@ -412,6 +539,21 @@ pub fn workspace_set_root(
         root,
         source: root_source(&conn, conversation_id.as_deref()).to_string(),
     })
+}
+
+/// List installed WSL distributions as Windows-visible roots.
+#[tauri::command]
+pub fn workspace_wsl_roots() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(r"\\wsl$") {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                out.push(entry.path().to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 #[tauri::command]

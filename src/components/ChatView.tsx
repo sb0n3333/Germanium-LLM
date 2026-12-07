@@ -1089,14 +1089,20 @@ function ToolConfirmCard() {
         <pre className="mt-2 max-h-[160px] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--code-bg)] p-2 text-[11.5px] text-[var(--text-muted)]">
           {pretty}
         </pre>
-        <div className="mt-3 flex justify-end gap-2">
-          <Button size="sm" onClick={() => void confirmTool(false)}>
+        <div className="mt-3 flex flex-wrap justify-end gap-2">
+          <Button size="sm" onClick={() => void confirmTool("deny")}>
             {t("tools.deny")}
+          </Button>
+          <Button size="sm" variant="subtle" onClick={() => void confirmTool("session")}>
+            {t("tools.alwaysSession")}
+          </Button>
+          <Button size="sm" variant="subtle" onClick={() => void confirmTool("project")}>
+            {t("tools.alwaysProject")}
           </Button>
           <Button
             size="sm"
             variant="primary"
-            onClick={() => void confirmTool(true)}
+            onClick={() => void confirmTool("allow")}
           >
             {t("tools.allow")}
           </Button>

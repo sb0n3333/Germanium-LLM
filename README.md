@@ -2,7 +2,7 @@
 
 Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.1-3 RC2 - beta (pre-release)
+- **Version:** 0.2.1.4 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
@@ -236,18 +236,22 @@ prices and categories are applied automatically. You can also add any model manu
 - **Minimize to tray**: closing hides the window to the tray; Show/Hide/Quit menu and left-click toggle; background tasks continue.
 - **Drag & drop chats into folders**, and drop onto the unfiled area to unfile.
 
-### Remaining scope for 0.2.1
+### Shipped in 0.2.1.4
 
-- Go-to-line inside the file viewer when clicking a diagnostic.
-- `didChange` after patches so LSP diagnostics refresh without a restart.
-- Automatic verify в†’ feed model в†’ fix в†’ retry loop with an iteration cap.
-- Git diff viewer, branch switching and stage-all.
-- Granular permissions (session/project/tool/command) and persistent agent sessions.
-- `.gitignore`-aware tree, filesystem watcher and Windows/WSL workspace switching.
-- Screenshot vision analysis for the GUI agent.
+- **Reasoning off** now reaches the provider instead of being dropped: OpenAI-compatible requests send an explicit disable (with a safe retry when a server rejects it), Gemini sends `thinkingBudget: 0`, and reasoning output is hidden and not stored when the level is Off.
+- **LSP `didChange`**: applying a patch, `host_write_file` or `host_edit_file` pushes the new document contents to a running language server, so diagnostics refresh without restarting it.
+- **Automatic verify loop**: after a successful patch, the per-chat verification command runs automatically; failures are fed back to the model for up to two fix-and-retry rounds.
+- **Go-to-line**: diagnostics and verification problems open the file viewer at the exact line and briefly highlight it. Existing file tabs are reused.
+- **Git**: branch switcher, stage-all and an inline diff viewer.
+- **Granular permissions**: tool approvals now offer Allow / Deny / Always in this chat / Always in this project. Project grants survive restarts and can be revoked from the chat settings modal.
+- **OpenCode resume**: the experimental mode persists its step transcript and resumes after an app restart instead of losing the turn.
+- **Workspace**: `.gitignore`-aware file tree and search, a 5-second polling watcher in the Files tab, and WSL workspace selection via the WSL folder picker (POSIX paths are mapped to `\\wsl$\<distro>`).
+- **Screenshot analysis**: `gui_screenshot` can describe the screen through the configured Vision model role, returning text the agent can act on.
+- **OpenCode-Variant** remains experimental: no parallel tool fibers and no Anthropic/Gemini path yet.
 
 ### Release channels
 
 GitHub: https://github.com/sb0n3333/Germanium-LLM/releases
 
 Installers are NSIS builds in `src-tauri/target/release/bundle/nsis/`; GitHub releases also provide source archives for each tag. Android is planned for 0.2.2 and is not part of 0.2.1.
+

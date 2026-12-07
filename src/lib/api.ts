@@ -592,8 +592,8 @@ export const api = {
     }),
   cancelChat: (requestId: string) =>
     invoke<void>("cancel_chat", { requestId }),
-  confirmTool: (callId: string, allowed: boolean) =>
-    invoke<void>("confirm_tool", { callId, allowed }),
+  confirmTool: (callId: string, decision: "allow" | "deny" | "session" | "project") =>
+    invoke<void>("confirm_tool", { callId, decision }),
 
   listTasks: () => invoke<Task[]>("list_tasks"),
   saveTask: (input: TaskInput) => invoke<Task>("save_task", { input }),
@@ -831,6 +831,7 @@ export const api = {
     }),
   workspaceRead: (conversationId: string | null, path: string) =>
     invoke<string>("workspace_read", { conversationId, path }),
+  workspaceWslRoots: () => invoke<string[]>("workspace_wsl_roots"),
 
   checkpointsList: (conversationId: string) =>
     invoke<Checkpoint[]>("checkpoints_list", { conversationId }),
@@ -883,6 +884,12 @@ export const api = {
     invoke<void>("lsp_open", { conversationId, path }),
   lspDiagnostics: (conversationId: string) =>
     invoke<LspDiagnostic[]>("lsp_diagnostics", { conversationId }),
+  listPermissions: (conversationId: string) =>
+    invoke<PermissionEntry[]>("list_permissions", { conversationId }),
+  revokePermission: (conversationId: string, tool: string, scope: string) =>
+    invoke<void>("revoke_permission", { conversationId, tool, scope }),
+  clearSessionPermissions: (conversationId: string) =>
+    invoke<void>("clear_session_permissions", { conversationId }),
 
   terminalRun: (command: string, cwd: string | null) =>
     invoke<TerminalResult>("terminal_run", { command, cwd }),
@@ -978,3 +985,5 @@ export type LspDiagnostic = {
   message: string;
   severity: number;
 };
+
+export type PermissionEntry = { tool: string; scope: string };

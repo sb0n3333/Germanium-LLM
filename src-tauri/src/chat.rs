@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use base64::Engine;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -182,7 +183,9 @@ pub async fn send_chat(
         db::model_limits(&conn, &provider_id, &model).and_then(|(_, output)| output)
     };
     let reasoning_effort = if reasoning_supported {
-        conv.reasoning_effort.clone().filter(|e| e != "off")
+        // Keep "off" so every adapter can explicitly disable provider-side
+        // reasoning instead of silently falling back to the provider default.
+        conv.reasoning_effort.clone()
     } else {
         None
     };
@@ -460,12 +463,15 @@ pub async fn send_chat(
         db: state.db.clone(),
         cancellations: state.cancellations.clone(),
         pending_tools: state.pending_tools.clone(),
+        permissions: state.permissions.clone(),
+        lsp: state.lsp.clone(),
         vertex_tokens: state.vertex_tokens.clone(),
         cancel,
         started_at: Instant::now(),
         first_token_at: OnceLock::new(),
         reasoning_started_at: OnceLock::new(),
         reasoning_ms: AtomicI64::new(0),
+        patch_applied: AtomicBool::new(false),
         steps: Mutex::new(Vec::new()),
         tool_diffs: Mutex::new(HashMap::new()),
         request_id,
@@ -509,19 +515,41 @@ pub fn cancel_chat(state: State<'_, AppState>, request_id: String) {
     }
     // Unblock any tool approval waiting on this request.
     if let Ok(mut pending) = state.pending_tools.lock() {
-        for (_, tx) in pending.drain() {
-            let _ = tx.send(false);
+        for (_, approval) in pending.drain() {
+            let _ = approval.tx.send(false);
         }
     }
 }
 
+/// Resolve a pending tool approval. `decision` is one of
+/// `allow | deny | session | project`. Session/project also persist the grant.
 #[tauri::command]
-pub fn confirm_tool(state: State<'_, AppState>, call_id: String, allowed: bool) {
-    if let Ok(mut map) = state.pending_tools.lock() {
-        if let Some(tx) = map.remove(&call_id) {
-            let _ = tx.send(allowed);
+pub fn confirm_tool(state: State<'_, AppState>, call_id: String, decision: String) {
+    let approval = match state.pending_tools.lock() {
+        Ok(mut map) => map.remove(&call_id),
+        Err(_) => None,
+    };
+    let Some(approval) = approval else {
+        return;
+    };
+    let parsed = crate::permissions::Decision::parse(&decision)
+        .unwrap_or(crate::permissions::Decision::Deny);
+    if matches!(
+        parsed,
+        crate::permissions::Decision::Session | crate::permissions::Decision::Project
+    ) {
+        if let Ok(conn) = state.db.lock() {
+            let _ = crate::permissions::grant(
+                &state,
+                &conn,
+                &approval.conversation_id,
+                &approval.tool,
+                parsed,
+            );
         }
     }
+    let allowed = !matches!(parsed, crate::permissions::Decision::Deny);
+    let _ = approval.tx.send(allowed);
 }
 
 #[cfg(test)]
@@ -1054,8 +1082,13 @@ fn tool_definitions(job: &StreamJob) -> Value {
             "type": "function",
             "function": {
                 "name": "gui_screenshot",
-                "description": "Capture the whole virtual desktop to a PNG file and return its path, origin and size. Use the geometry to translate what you see into mouse coordinates.",
-                "parameters": { "type": "object", "properties": {} }
+                "description": "Capture the whole virtual desktop to a PNG file and return its path, origin and size. When a Vision model role is configured, also returns a textual description of the screen so you can act on it. Use the geometry to translate what you see into mouse coordinates.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "analyze": { "type": "boolean", "description": "Describe the screenshot with the Vision model (default true)" }
+                    }
+                }
             }
         }));
         definitions.push(json!({
@@ -1377,13 +1410,16 @@ struct StreamJob {
     client: reqwest::Client,
     db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     cancellations: Arc<std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    pending_tools: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pending_tools: Arc<std::sync::Mutex<HashMap<String, crate::state::PendingApproval>>>,
+    permissions: Arc<std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>>,
+    lsp: Arc<std::sync::Mutex<HashMap<String, crate::lsp::LspSession>>>,
     vertex_tokens: vertex::TokenCache,
     cancel: Arc<AtomicBool>,
     started_at: Instant,
     first_token_at: OnceLock<Instant>,
     reasoning_started_at: OnceLock<Instant>,
     reasoning_ms: AtomicI64,
+    patch_applied: AtomicBool,
     steps: Mutex<Vec<MessageStep>>,
     tool_diffs: Mutex<HashMap<String, DiffStat>>,
     request_id: String,
@@ -1453,6 +1489,9 @@ impl StreamJob {
     }
 
     fn emit_reasoning(&self, delta: &str) {
+        if self.reasoning_effort.as_deref() == Some("off") {
+            return;
+        }
         let _ = self.reasoning_started_at.set(Instant::now());
         let _ = self.app.emit(
             EVT_REASONING,
@@ -1564,6 +1603,18 @@ impl StreamJob {
                 | "gui_type"
                 | "gui_key"
         );
+        // A previous “always in this chat / project” decision skips the prompt.
+        if let Ok(conn) = self.db.lock() {
+            if crate::permissions::is_allowed_in(
+                &self.permissions,
+                &conn,
+                &self.conversation_id,
+                name,
+            ) {
+                return true;
+            }
+        }
+
         let needs_ask = match self.confirm_mode.as_str() {
             "never" => false,
             "dangerous" => dangerous,
@@ -1577,7 +1628,14 @@ impl StreamJob {
         let (tx, mut rx) = oneshot::channel();
         match self.pending_tools.lock() {
             Ok(mut map) => {
-                map.insert(call_id.to_string(), tx);
+                map.insert(
+                    call_id.to_string(),
+                    crate::state::PendingApproval {
+                        tx,
+                        conversation_id: self.conversation_id.clone(),
+                        tool: name.to_string(),
+                    },
+                );
             }
             Err(_) => return false,
         }
@@ -1619,10 +1677,155 @@ impl StreamJob {
         }
     }
 
+    /// Send a screenshot to the configured Vision model role and return a short
+    /// textual description. Returns `None` when no vision model is available.
+    async fn analyze_screenshot(&self, path: &str) -> Option<String> {
+        let (provider, model) = {
+            let conn = self.db.lock().ok()?;
+            let roles: Value = db::get_setting(&conn, "models.roles")
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or(Value::Null);
+            let provider_id = roles["vision"]["providerId"].as_str()?.to_string();
+            let model = roles["vision"]["model"].as_str()?.to_string();
+            let provider = db::get_provider(&conn, &provider_id).ok()??;
+            (provider, model)
+        };
+        let bytes = std::fs::read(path).ok()?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let prompt = "Describe this desktop screenshot precisely. Name the visible windows, their titles, \
+                      the most important controls and any visible error dialogs. Mention approximate screen \
+                      coordinates of controls worth clicking.";
+        let base = provider.base_url.trim().trim_end_matches('/');
+        let key = state::get_api_key(&provider.id).unwrap_or_default();
+        let response = match provider.kind.as_str() {
+            "anthropic" => {
+                self.client
+                    .post(format!("{base}/messages"))
+                    .header("anthropic-version", "2023-06-01")
+                    .header("x-api-key", key)
+                    .json(&json!({
+                        "model": model,
+                        "max_tokens": 800,
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } },
+                                { "type": "text", "text": prompt }
+                            ]
+                        }]
+                    }))
+                    .send()
+                    .await
+                    .ok()?
+            }
+            "gemini" | "vertex" => {
+                if provider.kind == "vertex" {
+                    return None;
+                }
+                let name = gemini_model_name(&model);
+                self.client
+                    .post(format!("{base}/models/{name}:generateContent"))
+                    .header("x-goog-api-key", key)
+                    .json(&json!({
+                        "contents": [{
+                            "role": "user",
+                            "parts": [
+                                { "inlineData": { "mimeType": "image/png", "data": data } },
+                                { "text": prompt }
+                            ]
+                        }]
+                    }))
+                    .send()
+                    .await
+                    .ok()?
+            }
+            _ => {
+                self.client
+                    .post(format!("{base}/chat/completions"))
+                    .bearer_auth(key)
+                    .json(&json!({
+                        "model": model,
+                        "stream": false,
+                        "max_tokens": 800,
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                { "type": "text", "text": prompt },
+                                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{data}") } }
+                            ]
+                        }]
+                    }))
+                    .send()
+                    .await
+                    .ok()?
+            }
+        };
+        let value: Value = response.json().await.ok()?;
+        let text = value["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| value["content"][0]["text"].as_str().map(str::to_string))
+            .or_else(|| {
+                value["candidates"][0]["content"]["parts"]
+                    .as_array()
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+            })
+            .unwrap_or_default();
+        let text = text.trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.chars().take(6000).collect())
+        }
+    }
+
     fn store_diff(&self, call_id: &str, diff: DiffStat) {
         if let Ok(mut diffs) = self.tool_diffs.lock() {
             diffs.insert(call_id.to_string(), diff);
         }
+    }
+
+    /// Run the per-chat verification command after a patch. Returns the failure
+    /// output when it exits non-zero, or `None` when verification passed or is
+    /// not configured.
+    async fn verify_failure(&self) -> Option<String> {
+        let (command_text, root) = {
+            let conn = self.db.lock().ok()?;
+            let command_text = db::get_setting(
+                &conn,
+                &format!("verify.command.{}", self.conversation_id),
+            )
+            .or_else(|| db::get_setting(&conn, "verify.command"))
+            .unwrap_or_default();
+            if command_text.trim().is_empty() {
+                return None;
+            }
+            let root = crate::workspace::engine_root(&conn, &self.conversation_id).ok()?;
+            (command_text, root)
+        };
+        let result = crate::verify::run_command(&root, &command_text).await.ok()?;
+        if result.code == 0 {
+            return None;
+        }
+        let mut text = format!(
+            "Automatic verification failed with exit {} after {} ms.\n",
+            result.code, result.duration_ms
+        );
+        if !result.stdout.trim().is_empty() {
+            text.push_str("\nSTDOUT:\n");
+            text.push_str(&result.stdout.chars().take(6000).collect::<String>());
+        }
+        if !result.stderr.trim().is_empty() {
+            text.push_str("\nSTDERR:\n");
+            text.push_str(&result.stderr.chars().take(6000).collect::<String>());
+        }
+        Some(text)
     }
 
     fn stream_idle_secs(&self) -> u64 {
@@ -1726,6 +1929,12 @@ impl StreamJob {
                     let append = args["append"].as_bool().unwrap_or(false);
                     match host::write_file(cfg, path, content, append) {
                         Ok((output, previous)) => {
+                            self.patch_applied.store(true, Ordering::SeqCst);
+                            crate::lsp::did_change(
+                                &self.lsp,
+                                &self.conversation_id,
+                                &[path.to_string()],
+                            );
                             if let Some(old) = previous {
                                 let new = if append {
                                     format!("{old}{content}")
@@ -1749,6 +1958,12 @@ impl StreamJob {
                     let replace_all = args["replace_all"].as_bool().unwrap_or(false);
                     match host::edit_file(cfg, path, old_string, new_string, replace_all) {
                         Ok((output, old, new)) => {
+                            self.patch_applied.store(true, Ordering::SeqCst);
+                            crate::lsp::did_change(
+                                &self.lsp,
+                                &self.conversation_id,
+                                &[path.to_string()],
+                            );
                             self.store_diff(call_id, build_diff(&old, &new));
                             output
                         }
@@ -1850,10 +2065,25 @@ impl StreamJob {
                     .unwrap_or(0);
                 let path = dir.join(format!("screen-{stamp}.png"));
                 match gui::screenshot(&path) {
-                    Ok(info) => format!(
-                        "Screenshot saved to {} (virtual screen at {},{} {}x{}).",
-                        info.path, info.x, info.y, info.width, info.height
-                    ),
+                    Ok(info) => {
+                        let mut text = format!(
+                            "Screenshot saved to {} (virtual screen at {},{} {}x{}).",
+                            info.path, info.x, info.y, info.width, info.height
+                        );
+                        let analyze = args["analyze"].as_bool().unwrap_or(true);
+                        if analyze {
+                            match self.analyze_screenshot(&info.path).await {
+                                Some(description) => {
+                                    text.push_str("\n\nScreenshot analysis:\n");
+                                    text.push_str(&description);
+                                }
+                                None => text.push_str(
+                                    "\n\nVision analysis is unavailable: configure a Vision model role in Settings → Models to let the agent read screenshots.",
+                                ),
+                            }
+                        }
+                        text
+                    }
                     Err(e) => format!("gui_screenshot failed: {e}"),
                 }
             }
@@ -2012,6 +2242,14 @@ impl StreamJob {
                         } else {
                             "Patch applied atomically."
                         };
+                        if !result.dry_run {
+                            self.patch_applied.store(true, Ordering::SeqCst);
+                            crate::lsp::did_change(
+                                &self.lsp,
+                                &self.conversation_id,
+                                &result.changed,
+                            );
+                        }
                         format!(
                             "{} {} file(s), {} hunk(s).\n\n{}",
                             mode, result.files, result.hunks, result.diff
@@ -2583,6 +2821,7 @@ fn tool_name_for_call(messages: &[Value], call_id: &str) -> String {
 
 fn gemini_thinking_budget(effort: &str) -> i64 {
     match effort {
+        "off" => 0,
         "minimal" => 512,
         "low" => 1024,
         "medium" => 4096,
@@ -2591,7 +2830,31 @@ fn gemini_thinking_budget(effort: &str) -> i64 {
     }
 }
 
-fn finish_native(
+/// Ask an OpenAI-compatible endpoint to stop reasoning. Providers expose this
+/// under different names, so pick the best-known switch for each host and fall
+/// back to `reasoning_effort: "none"`.
+fn disable_openai_reasoning(body: &mut Value, base_url: &str) {
+    let host = base_url.to_ascii_lowercase();
+    if host.contains("openrouter.ai") {
+        body["reasoning"] = json!({ "enabled": false });
+    } else if host.contains("api.deepseek.com") {
+        body["thinking"] = json!({ "type": "disabled" });
+    } else {
+        body["reasoning_effort"] = json!("none");
+    }
+}
+
+fn apply_openai_reasoning(body: &mut Value, effort: Option<&str>, base_url: &str) {
+    match effort {
+        Some("off") => disable_openai_reasoning(body, base_url),
+        Some(value) => {
+            body["reasoning_effort"] = json!(value);
+        }
+        None => {}
+    }
+}
+
+async fn finish_native(
     job: &StreamJob,
     content: String,
     thinking: String,
@@ -2610,7 +2873,7 @@ fn finish_native(
     let (duration_ms, ttft_ms) = job.metrics();
     let message = {
         let conn = job.db.lock().map_err(|e| e.to_string())?;
-        let thinking_opt = if thinking.is_empty() {
+        let thinking_opt = if thinking.is_empty() || job.reasoning_effort.as_deref() == Some("off") {
             None
         } else {
             Some(thinking.as_str())
@@ -2639,6 +2902,14 @@ fn finish_native(
         msg
     };
 
+    let is_first_turn = job.messages.iter().filter(|m| m["role"].as_str() == Some("assistant")).count() == 0;
+    if !cancelled && is_first_turn && !message.content.trim().is_empty() {
+        generate_smart_title(job, &message.content).await;
+    }
+    let is_first_turn = job.messages.iter().filter(|m| m["role"].as_str() == Some("assistant")).count() == 0;
+    if !cancelled && is_first_turn && !message.content.trim().is_empty() {
+        generate_smart_title(job, &message.content).await;
+    }
     job.finish(message, cancelled);
     Ok(())
 }
@@ -2655,6 +2926,7 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
     let mut cancelled = false;
     let mut usage_input = 0i64;
     let mut usage_output = 0i64;
+    let mut verify_attempts = 0u32;
 
     for round in 0..12 {
         let mut max_tokens = job.max_output.unwrap_or(4096).max(512);
@@ -2835,6 +3107,29 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
         }
 
         if calls.is_empty() {
+            if job.patch_applied.swap(false, Ordering::SeqCst) && verify_attempts < 2 {
+                verify_attempts += 1;
+                if let Some(feedback) = job.verify_failure().await {
+                    job.emit_tool_result(
+                        &format!("auto-verify-{verify_attempts}"),
+                        "verify_run",
+                        &json!({}),
+                        &feedback,
+                        false,
+                        0,
+                    );
+                    conversation.push(json!({
+                        "role": "user",
+                        "content": [{
+                            "type": "text",
+                            "text": format!(
+                                "Automatic verification failed. Fix the errors below and finish the task.\n\n{feedback}"
+                            )
+                        }]
+                    }));
+                    continue;
+                }
+            }
             final_content = content;
             final_thinking = thinking;
             break;
@@ -2895,7 +3190,7 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
         usage_output,
         cancelled,
         tools_enabled,
-    )
+    ).await
 }
 
 async fn run_gemini(job: &StreamJob) -> Result<(), String> {
@@ -2918,6 +3213,7 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
     let mut cancelled = false;
     let mut usage_input = 0i64;
     let mut usage_output = 0i64;
+    let mut verify_attempts = 0u32;
 
     for round in 0..12 {
         let mut body = json!({ "contents": conversation });
@@ -2937,7 +3233,9 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
         }
         if let Some(effort) = job.reasoning_effort.as_ref() {
             let budget = gemini_thinking_budget(effort);
-            if budget > 0 {
+            if effort == "off" {
+                generation["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+            } else if budget > 0 {
                 generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
             }
         }
@@ -3085,6 +3383,28 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
         }
 
         if calls.is_empty() {
+            if job.patch_applied.swap(false, Ordering::SeqCst) && verify_attempts < 2 {
+                verify_attempts += 1;
+                if let Some(feedback) = job.verify_failure().await {
+                    job.emit_tool_result(
+                        &format!("auto-verify-{verify_attempts}"),
+                        "verify_run",
+                        &json!({}),
+                        &feedback,
+                        false,
+                        0,
+                    );
+                    conversation.push(json!({
+                        "role": "user",
+                        "parts": [{
+                            "text": format!(
+                                "Automatic verification failed. Fix the errors below and finish the task.\n\n{feedback}"
+                            )
+                        }]
+                    }));
+                    continue;
+                }
+            }
             final_content = content;
             final_thinking = thinking;
             break;
@@ -3139,7 +3459,113 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
         usage_output,
         cancelled,
         tools_enabled,
-    )
+    ).await
+}
+
+async fn generate_smart_title(job: &StreamJob, assistant_reply: &str) {
+    let user_msg = job
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m["role"].as_str() == Some("user"))
+        .and_then(|m| {
+            m["content"].as_str().map(str::to_string).or_else(|| {
+                m["content"].as_array().and_then(|arr| {
+                    arr.iter()
+                        .find(|p| p["type"].as_str() == Some("text"))
+                        .and_then(|p| p["text"].as_str().map(str::to_string))
+                })
+            })
+        })
+        .unwrap_or_default();
+
+    if user_msg.trim().is_empty() {
+        return;
+    }
+
+    let prompt = format!(
+        "Generate a very short, concise title (2 to 5 words) for this chat in the same language as the user's message. Return ONLY the title text, without quotes, punctuation at the end, or explanations.\n\nUser: {}\nAssistant: {}",
+        user_msg.chars().take(400).collect::<String>(),
+        assistant_reply.chars().take(400).collect::<String>()
+    );
+
+    let generated = match job.provider_kind.as_str() {
+        "openai" => {
+            let url = format!("{}/chat/completions", job.base_url.trim().trim_end_matches('/'));
+            let body = json!({
+                "model": job.model,
+                "messages": [{ "role": "user", "content": prompt }],
+                "max_tokens": 32,
+                "temperature": 0.3,
+                "thinking": { "type": "disabled" },
+                "reasoning_effort": "none"
+            });
+            let mut req = job.client.post(&url).json(&body);
+            if let Some(key) = job.api_key.as_ref() {
+                req = req.bearer_auth(key);
+            }
+            if let Ok(resp) = req.send().await {
+                if let Ok(val) = resp.json::<Value>().await {
+                    val["choices"][0]["message"]["content"].as_str().map(str::to_string)
+                } else { None }
+            } else { None }
+        }
+        "anthropic" => {
+            let url = format!("{}/messages", job.base_url.trim().trim_end_matches('/'));
+            let body = json!({
+                "model": job.model,
+                "max_tokens": 32,
+                "messages": [{ "role": "user", "content": prompt }]
+            });
+            let mut req = job.client.post(&url).header("anthropic-version", "2023-06-01").json(&body);
+            if let Some(key) = job.api_key.as_ref() {
+                req = req.header("x-api-key", key);
+            }
+            if let Ok(resp) = req.send().await {
+                if let Ok(val) = resp.json::<Value>().await {
+                    val["content"][0]["text"].as_str().map(str::to_string)
+                } else { None }
+            } else { None }
+        }
+        "gemini" => {
+            let model = gemini_model_name(&job.model);
+            let url = format!("{}/models/{model}:generateContent", job.base_url.trim().trim_end_matches('/'));
+            let body = json!({
+                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+                "generationConfig": { "maxOutputTokens": 32, "temperature": 0.3, "thinkingConfig": { "thinkingBudget": 0 } }
+            });
+            let mut req = job.client.post(&url).json(&body);
+            if let Some(key) = job.api_key.as_ref() {
+                req = req.header("x-goog-api-key", key);
+            }
+            if let Ok(resp) = req.send().await {
+                if let Ok(val) = resp.json::<Value>().await {
+                    val["candidates"][0]["content"]["parts"][0]["text"].as_str().map(str::to_string)
+                } else { None }
+            } else { None }
+        }
+        _ => None,
+    };
+
+    if let Some(raw_title) = generated {
+        let cleaned: String = raw_title
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'' || c == '«' || c == '»' || c == '.')
+            .chars()
+            .take(60)
+            .collect();
+        if !cleaned.is_empty() {
+            if let Ok(conn) = job.db.lock() {
+                let _ = conn.execute(
+                    "UPDATE conversations SET title = ?1 WHERE id = ?2",
+                    rusqlite::params![cleaned, job.conversation_id],
+                );
+            }
+        }
+    }
 }
 
 async fn run(job: StreamJob) {
@@ -3159,7 +3585,7 @@ async fn run(job: StreamJob) {
         map.remove(&job.request_id);
     }
     if let Ok(mut map) = job.pending_tools.lock() {
-        map.retain(|_, tx| !tx.is_closed());
+        map.retain(|_, approval| !approval.tx.is_closed());
     }
 }
 
@@ -3169,12 +3595,33 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
         job.base_url.trim().trim_end_matches('/')
     );
     let checkpoint = format!("opencode.steps.{}", job.request_id);
-    let mut messages = {
+    let resume_key = format!("opencode.resume.{}", job.conversation_id);
+    let (mut messages, resumed) = {
         let conn = job.db.lock().map_err(|e| e.to_string())?;
-        db::get_setting(&conn, &checkpoint)
+        if let Some(saved) = db::get_setting(&conn, &checkpoint)
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-            .unwrap_or_else(|| job.messages.clone())
+        {
+            (saved, false)
+        } else if let Some(saved) = db::get_setting(&conn, &resume_key)
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+        {
+            (saved, true)
+        } else {
+            (job.messages.clone(), false)
+        }
     };
+    // After a restart the request id is new but the persisted transcript exists.
+    // Append the freshly submitted user message so the model sees the new turn.
+    if resumed {
+        if let Some(last) = job.messages.last() {
+            if last["role"].as_str() == Some("user")
+                && messages.last().map(|value| value.to_string())
+                    != Some(last.to_string())
+            {
+                messages.push(last.clone());
+            }
+        }
+    }
     let definitions = tool_definitions(job);
     let tools_enabled = job.search_tool.is_some()
         || job.sandbox.is_some()
@@ -3190,6 +3637,7 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
     let mut cancelled = false;
     let mut usage_input = 0i64;
     let mut usage_output = 0i64;
+    let mut verify_attempts = 0u32;
 
     let persist_steps = |steps: &[MessageStep]| {
         if let Ok(conn) = job.db.lock() {
@@ -3208,9 +3656,7 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             "stream_options": { "include_usage": true },
             "messages": messages,
         });
-        if let Some(effort) = job.reasoning_effort.as_ref() {
-            body["reasoning_effort"] = json!(effort);
-        }
+        apply_openai_reasoning(&mut body, job.reasoning_effort.as_deref(), &job.base_url);
         if tools_enabled {
             body["tools"] = definitions.clone();
             body["tool_choice"] = json!("auto");
@@ -3219,8 +3665,29 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
         if let Some(key) = job.api_key.as_ref() {
             request = request.bearer_auth(key);
         }
-        let response = request.send().await.map_err(|e| e.to_string())?;
-        let status = response.status();
+        let mut response = request.send().await.map_err(|e| e.to_string())?;
+        let mut status = response.status();
+        // Some OpenAI-compatible servers reject “none” as a reasoning value.
+        // When reasoning was explicitly disabled, retry once without the field
+        // rather than failing the whole request.
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && job.reasoning_effort.as_deref() == Some("off")
+        {
+            let mut fallback = body.clone();
+            if let Some(map) = fallback.as_object_mut() {
+                map.remove("reasoning_effort");
+                map.remove("reasoning");
+                map.remove("thinking");
+            }
+            let mut retry = job.client.post(&url).json(&fallback);
+            if let Some(key) = job.api_key.as_ref() {
+                retry = retry.bearer_auth(key);
+            }
+            if let Ok(next) = retry.send().await {
+                response = next;
+                status = response.status();
+            }
+        }
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(format!("HTTP {}: {}", status.as_u16(), text.chars().take(800).collect::<String>()));
@@ -3310,6 +3777,31 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             .map(|(_, call)| (call.id, call.name, call.arguments))
             .collect();
         if ordered.is_empty() {
+            if job.patch_applied.swap(false, Ordering::SeqCst) && verify_attempts < 2 {
+                verify_attempts += 1;
+                if let Some(feedback) = job.verify_failure().await {
+                    job.emit_tool_result(
+                        &format!("auto-verify-{verify_attempts}"),
+                        "verify_run",
+                        &json!({}),
+                        &feedback,
+                        false,
+                        0,
+                    );
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "Automatic verification failed. Fix the errors below and finish the task.\n\n{feedback}"
+                        )
+                    }));
+                    if let Ok(conn) = job.db.lock() {
+                        if let Ok(raw) = serde_json::to_string(&messages) {
+                            let _ = db::set_setting(&conn, &checkpoint, &raw);
+                        }
+                    }
+                    continue;
+                }
+            }
             final_content = content;
             final_thinking = thinking;
             break;
@@ -3372,6 +3864,7 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
         if let Ok(conn) = job.db.lock() {
             if let Ok(raw) = serde_json::to_string(&messages) {
                 let _ = db::set_setting(&conn, &checkpoint, &raw);
+                let _ = db::set_setting(&conn, &resume_key, &raw);
             }
         }
         if round == 11 {
@@ -3380,7 +3873,16 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
         }
     }
 
-    finish_native(job, final_content, final_thinking, usage_input, usage_output, cancelled, true)
+    let result = finish_native(job, final_content, final_thinking, usage_input, usage_output, cancelled, true).await;
+    if result.is_ok() {
+        if let Ok(conn) = job.db.lock() {
+            let _ = conn.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                [&resume_key],
+            );
+        }
+    }
+    result
 }
 
 async fn run_agent(job: &StreamJob) -> Result<(), String> {
@@ -3406,6 +3908,7 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
     let mut cancelled = false;
     let mut usage_input = 0i64;
     let mut usage_output = 0i64;
+    let mut verify_attempts = 0u32;
 
     for round in 0..12 {
         let mut body = json!({
@@ -3414,9 +3917,7 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             "stream_options": { "include_usage": true },
             "messages": messages,
         });
-        if let Some(effort) = job.reasoning_effort.as_ref() {
-            body["reasoning_effort"] = json!(effort);
-        }
+        apply_openai_reasoning(&mut body, job.reasoning_effort.as_deref(), &job.base_url);
         if let Some(temperature) = job.temperature {
             body["temperature"] = json!(temperature);
         }
@@ -3430,8 +3931,26 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             request = request.bearer_auth(key);
         }
 
-        let response = request.send().await.map_err(|e| e.to_string())?;
-        let status = response.status();
+        let mut response = request.send().await.map_err(|e| e.to_string())?;
+        let mut status = response.status();
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && job.reasoning_effort.as_deref() == Some("off")
+        {
+            let mut fallback = body.clone();
+            if let Some(map) = fallback.as_object_mut() {
+                map.remove("reasoning_effort");
+                map.remove("reasoning");
+                map.remove("thinking");
+            }
+            let mut retry = job.client.post(&url).json(&fallback);
+            if let Some(key) = job.api_key.as_ref() {
+                retry = retry.bearer_auth(key);
+            }
+            if let Ok(next) = retry.send().await {
+                response = next;
+                status = response.status();
+            }
+        }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             let body = body.chars().take(800).collect::<String>();
@@ -3553,6 +4072,26 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
         }
 
         if calls.is_empty() {
+            if job.patch_applied.swap(false, Ordering::SeqCst) && verify_attempts < 2 {
+                verify_attempts += 1;
+                if let Some(feedback) = job.verify_failure().await {
+                    job.emit_tool_result(
+                        &format!("auto-verify-{verify_attempts}"),
+                        "verify_run",
+                        &json!({}),
+                        &feedback,
+                        false,
+                        0,
+                    );
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "Automatic verification failed. Fix the errors below and finish the task.\n\n{feedback}"
+                        )
+                    }));
+                    continue;
+                }
+            }
             final_content = content;
             final_thinking = thinking;
             break;
@@ -3665,6 +4204,10 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
         msg
     };
 
+    let is_first_turn = job.messages.iter().filter(|m| m["role"].as_str() == Some("assistant")).count() == 0;
+    if !cancelled && is_first_turn && !message.content.trim().is_empty() {
+        generate_smart_title(job, &message.content).await;
+    }
     job.finish(message, cancelled);
     Ok(())
 }

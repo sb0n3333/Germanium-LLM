@@ -4,7 +4,7 @@
 //! handshake, sends `didOpen` for opened files and caches
 //! `publishDiagnostics` notifications. Servers are never bundled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
@@ -31,6 +31,9 @@ pub struct LspDiagnostic {
 pub struct LspSession {
     pub stdin: Arc<Mutex<ChildStdin>>,
     pub diagnostics: Arc<Mutex<HashMap<String, Vec<LspDiagnostic>>>>,
+    pub versions: Arc<Mutex<HashMap<String, u32>>>,
+    pub opened: Arc<Mutex<HashSet<String>>>,
+    pub root: PathBuf,
     pub child: Child,
 }
 
@@ -218,6 +221,9 @@ pub fn lsp_start(
             LspSession {
                 stdin: Arc::new(Mutex::new(stdin)),
                 diagnostics,
+                versions: Arc::new(Mutex::new(HashMap::new())),
+                opened: Arc::new(Mutex::new(HashSet::new())),
+                root,
                 child,
             },
         );
@@ -260,6 +266,12 @@ pub fn lsp_open(
         .get(&conversation_id)
         .ok_or("LSP is not running for this chat")?;
     let uri = path_to_uri(&file);
+    if let Ok(mut opened) = session.opened.lock() {
+        opened.insert(uri.clone());
+    }
+    if let Ok(mut versions) = session.versions.lock() {
+        versions.insert(uri.clone(), 1);
+    }
     let mut stdin = session.stdin.lock().map_err(|e| e.to_string())?;
     write_msg(
         &mut *stdin,
@@ -291,4 +303,58 @@ pub fn lsp_diagnostics(
     let mut out: Vec<LspDiagnostic> = map.values().flatten().cloned().collect();
     out.sort_by_key(|item| (item.path.clone(), item.line));
     Ok(out)
+}
+
+/// Push the current contents of changed files to a running language server.
+/// Only documents that were previously opened are sent, so servers never see
+/// a `didChange` for a URI they do not know.
+pub fn did_change(
+    sessions: &Arc<Mutex<HashMap<String, LspSession>>>,
+    conversation_id: &str,
+    relative_paths: &[String],
+) {
+    let Ok(sessions) = sessions.lock() else {
+        return;
+    };
+    let Some(session) = sessions.get(conversation_id) else {
+        return;
+    };
+    for relative in relative_paths {
+        let Ok(file) = workspace::resolve_inside(&session.root, relative) else {
+            continue;
+        };
+        let uri = path_to_uri(&file);
+        let known = session
+            .opened
+            .lock()
+            .map(|opened| opened.contains(&uri))
+            .unwrap_or(false);
+        if !known {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let version = {
+            let Ok(mut versions) = session.versions.lock() else {
+                continue;
+            };
+            let next = versions.get(&uri).copied().unwrap_or(1) + 1;
+            versions.insert(uri.clone(), next);
+            next
+        };
+        if let Ok(mut stdin) = session.stdin.lock() {
+            let _ = write_msg(
+                &mut *stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": { "uri": uri, "version": version },
+                        "contentChanges": [{ "text": text }]
+                    }
+                }),
+            );
+        }
+    }
 }

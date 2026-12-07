@@ -1,7 +1,7 @@
 {
   "name": "germanium",
   "private": true,
-  "version": "0.2.1-3",
+  "version": "0.2.1-4",
   "description": "Germanium — a minimalist local AI chat client",
   "author": "sb0n3",
   "type": "module",

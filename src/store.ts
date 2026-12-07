@@ -68,6 +68,8 @@ export type DockTab = {
   title: string | null;
   url: string | null;
   path: string | null;
+  /// 1-based target line for diagnostics and search results.
+  line: number | null;
 };
 
 export function dockTabLabelKind(kind: DockTabKind): string {
@@ -341,7 +343,7 @@ type Store = {
   setDockOverlayOpen: (open: boolean) => void;
   openDockTab: (
     kind: DockTabKind,
-    options?: { url?: string; path?: string; title?: string },
+    options?: { url?: string; path?: string; title?: string; line?: number },
   ) => void;
   closeDockTab: (id: string) => void;
   setActiveDockTab: (id: string) => void;
@@ -384,7 +386,7 @@ type Store = {
   appendDelta: (requestId: string, delta: string) => void;
   appendReasoning: (requestId: string, delta: string) => void;
   setPendingTool: (tool: PendingTool | null) => void;
-  confirmPendingTool: (allowed: boolean) => Promise<void>;
+  confirmPendingTool: (decision: "allow" | "deny" | "session" | "project") => Promise<void>;
   finishStream: (requestId: string, message: Message, cancelled: boolean) => void;
   failStream: (requestId: string, error: string) => void;
 
@@ -470,7 +472,7 @@ function dockId(): string {
 
 function newDockTab(
   kind: DockTabKind,
-  options?: { url?: string; path?: string; title?: string },
+  options?: { url?: string; path?: string; title?: string; line?: number },
 ): DockTab {
   return {
     id: dockId(),
@@ -478,6 +480,7 @@ function newDockTab(
     title: options?.title ?? null,
     url: options?.url ?? null,
     path: options?.path ?? null,
+    line: options?.line ?? null,
   };
 }
 
@@ -504,11 +507,19 @@ function loadDockTabs(): DockTab[] {
               "problems",
             ].includes(tab.kind),
         );
+        const normalized: DockTab[] = valid.map((tab) => ({
+          id: tab.id,
+          kind: tab.kind,
+          title: tab.title ?? null,
+          url: tab.url ?? null,
+          path: tab.path ?? null,
+          line: typeof tab.line === "number" ? tab.line : null,
+        }));
         // The context tab is always available.
-        if (!valid.some((tab) => tab.kind === "context")) {
-          valid.unshift(newDockTab("context"));
+        if (!normalized.some((tab) => tab.kind === "context")) {
+          normalized.unshift(newDockTab("context"));
         }
-        return valid;
+        return normalized;
       }
     } catch {
       // fall through to defaults
@@ -1333,6 +1344,22 @@ export const useStore = create<Store>((set, get) => ({
         return;
       }
     }
+    // Reuse a file tab that already points at the same path, updating its line.
+    if (kind === "file" && options?.path) {
+      const existing = state.dockTabs.find(
+        (tab) => tab.kind === "file" && tab.path === options.path,
+      );
+      if (existing) {
+        const tabs = state.dockTabs.map((tab) =>
+          tab.id === existing.id
+            ? { ...tab, line: options.line ?? null, title: options.title ?? tab.title }
+            : tab,
+        );
+        persistDock(tabs, existing.id, true);
+        set({ dockTabs: tabs, activeDockTab: existing.id, showRightPanel: true });
+        return;
+      }
+    }
     const tab = newDockTab(kind, options);
     const tabs = [...state.dockTabs, tab];
     persistDock(tabs, tab.id, true);
@@ -1880,12 +1907,12 @@ export const useStore = create<Store>((set, get) => ({
 
   setPendingTool: (tool) => set({ pendingTool: tool }),
 
-  confirmPendingTool: async (allowed) => {
+  confirmPendingTool: async (decision) => {
     const tool = get().pendingTool;
     if (!tool) return;
     set({ pendingTool: null });
     try {
-      await api.confirmTool(tool.callId, allowed);
+      await api.confirmTool(tool.callId, decision);
     } catch (e) {
       set({ error: String(e) });
     }

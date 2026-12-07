@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -10,11 +10,20 @@ use crate::vertex;
 
 pub const KEYRING_SERVICE: &str = "com.sb0n3.germanium";
 
+/// One in-flight tool approval. The metadata lets `confirm_tool` grant a
+/// durable session/project permission when the user picks “always”.
+pub struct PendingApproval {
+    pub tx: tokio::sync::oneshot::Sender<bool>,
+    pub conversation_id: String,
+    pub tool: String,
+}
+
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub client: reqwest::Client,
     pub cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    pub pending_tools: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    pub pending_tools: Arc<Mutex<HashMap<String, PendingApproval>>>,
+    pub permissions: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     pub vertex_tokens: vertex::TokenCache,
     pub pty: Arc<Mutex<HashMap<String, crate::terminal::PtySession>>>,
     pub lsp: Arc<Mutex<HashMap<String, crate::lsp::LspSession>>>,
@@ -25,13 +34,14 @@ impl AppState {
         Self {
             db: Arc::new(Mutex::new(db)),
             client: reqwest::Client::builder()
-                .user_agent("Germanium/0.2.1.3")
+                .user_agent("Germanium/0.2.1.4")
                 .connect_timeout(Duration::from_secs(30))
                 .timeout(Duration::from_secs(600))
                 .build()
                 .expect("failed to build http client"),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             pending_tools: Arc::new(Mutex::new(HashMap::new())),
+            permissions: Arc::new(Mutex::new(HashMap::new())),
             vertex_tokens: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(Mutex::new(HashMap::new())),
             lsp: Arc::new(Mutex::new(HashMap::new())),
@@ -46,6 +56,7 @@ impl AppState {
             client: self.client.clone(),
             cancellations: self.cancellations.clone(),
             pending_tools: self.pending_tools.clone(),
+            permissions: self.permissions.clone(),
             vertex_tokens: self.vertex_tokens.clone(),
             pty: self.pty.clone(),
             lsp: self.lsp.clone(),

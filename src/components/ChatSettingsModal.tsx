@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { X } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type PermissionEntry } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useStore } from "../store";
 import { Button, IconButton, Input, Select } from "./ui";
@@ -41,6 +41,21 @@ export function ChatSettingsModal() {
   const [bases, setBases] = useState<{ id: string; name: string }[]>([]);
   const [tags, setTags] = useState("");
   const [temp, setTemp] = useState<number | null>(null);
+  const [permissions, setPermissions] = useState<PermissionEntry[]>([]);
+
+  const reloadPermissions = async () => {
+    if (!id) return;
+    try {
+      setPermissions(await api.listPermissions(id));
+    } catch {
+      setPermissions([]);
+    }
+  };
+
+  useEffect(() => {
+    void reloadPermissions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
 
   useEffect(() => {
     void api
@@ -230,6 +245,54 @@ export function ChatSettingsModal() {
                   </label>
                 );
               })}
+            </div>
+          </section>
+
+          <section className="space-y-1">
+            <div className="flex items-center justify-between">
+              <p className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("tools.permissionsTitle")}
+              </p>
+              {permissions.length > 0 && (
+                <button
+                  onClick={() => {
+                    void api.clearSessionPermissions(id).then(reloadPermissions);
+                  }}
+                  className="text-[10.5px] text-[var(--text-faint)] hover:text-[var(--text)]"
+                >
+                  {t("tools.permissionsClearSession")}
+                </button>
+              )}
+            </div>
+            {permissions.length === 0 && (
+              <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                {t("tools.permissionsHint")}
+              </p>
+            )}
+            <div className="space-y-1">
+              {permissions.map((entry) => (
+                <div
+                  key={`${entry.scope}-${entry.tool}`}
+                  className="flex items-center gap-2 rounded-md border border-[var(--border)] px-2 py-1"
+                >
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--text-muted)]">
+                    {entry.tool}
+                  </span>
+                  <span className="text-[10px] uppercase tracking-wide text-[var(--text-faint)]">
+                    {entry.scope === "project" ? t("tools.permissionProject") : t("tools.permissionSession")}
+                  </span>
+                  <button
+                    onClick={() => {
+                      void api
+                        .revokePermission(id, entry.tool, entry.scope)
+                        .then(reloadPermissions);
+                    }}
+                    className="text-[10.5px] text-[var(--danger)]"
+                  >
+                    {t("tools.permissionsRevoke")}
+                  </button>
+                </div>
+              ))}
             </div>
           </section>
 

@@ -37,6 +37,8 @@ pub struct PatchResult {
     pub hunks: usize,
     pub dry_run: bool,
     pub diff: String,
+    /// Paths relative to the project root that were written (empty for dry runs).
+    pub changed: Vec<String>,
 }
 
 fn clean_path(raw: &str) -> String {
@@ -303,6 +305,7 @@ pub fn apply(
     let mut planned: Vec<(PathBuf, String, String)> = Vec::new();
     let mut diff = String::new();
     let mut hunk_count = 0usize;
+    let mut changed: Vec<String> = Vec::new();
 
     for file in &files {
         let path = workspace::resolve_inside(&root, &file.path)?;
@@ -338,7 +341,10 @@ pub fn apply(
         let mut written: Vec<(PathBuf, String)> = Vec::new();
         for (path, original, next) in &planned {
             match std::fs::write(path, next) {
-                Ok(()) => written.push((path.clone(), original.clone())),
+                Ok(()) => {
+                    written.push((path.clone(), original.clone()));
+                    changed.push(workspace::relative_path(&root, path));
+                }
                 Err(error) => {
                     // Roll back everything written in this call.
                     for (rollback_path, rollback_text) in written.iter().rev() {
@@ -358,6 +364,7 @@ pub fn apply(
         hunks: hunk_count,
         dry_run,
         diff,
+        changed,
     })
 }
 
@@ -392,6 +399,7 @@ pub fn apply_at_root(
         hunks: hunk_count,
         dry_run,
         diff,
+        changed: Vec::new(),
     })
 }
 

@@ -34,6 +34,7 @@ import {
   type Conversation,
   type MessageSearchHit,
 } from "../lib/api";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { useI18n } from "../lib/i18n";
 import { useStore } from "../store";
 import { AimpMiniPlayer } from "./AimpMiniPlayer";
@@ -203,10 +204,11 @@ export function Sidebar() {
           <MoreVertical size={14} />
         </button>
         <button
-          onClick={(e) => {
+          onClick={async (e) => {
             e.stopPropagation();
-            if (window.confirm(`${t("nav.delete")}?`)) {
-              void removeConversation(c.id);
+            const ok = await ask(`${t("nav.delete")}?`, { title: "Germanium", kind: "warning" });
+            if (ok) {
+              await removeConversation(c.id);
             }
           }}
           className="ui-conv-delete hidden h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-faint)] hover:bg-[var(--bg-elev-2)] hover:text-[var(--danger)] group-hover:flex"
@@ -496,10 +498,11 @@ export function Sidebar() {
                       </span>
                     </button>
                     <button
-                      onClick={(e) => {
+                      onClick={async (e) => {
                         e.stopPropagation();
-                        if (window.confirm(`${t("nav.deleteFolder")}?`)) {
-                          void deleteFolder(folder.id);
+                        const ok = await ask(`${t("nav.deleteFolder")}?`, { title: "Germanium", kind: "warning" });
+                        if (ok) {
+                          await deleteFolder(folder.id);
                         }
                       }}
                       className="h-5 w-5 rounded text-[var(--text-faint)] hover:text-[var(--danger)]"

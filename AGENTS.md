@@ -165,12 +165,12 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 - Right dock: `dockTabs` / `activeDockTab` / `dockFullscreen` in the Zustand store, persisted as `germanium.dockTabs`, `germanium.activeDockTab`, `germanium.dockFullscreen` and `germanium.rightPanelOpen`. Tab kinds are `context`, `messages`, `browser`, `terminal`, `file`, `files`, `checkpoints`, `git`, `plan`, `problems`. Context/messages are singletons; other tabs are created per open. `DockShell` renders only the active tab; browser tabs own a child webview each. Hidden browser webviews are coordinated through `dockOverlayOpen` so dock menus/modals are not clipped.
 - Embedded browser (`browser.rs`): one child WebView2 per browser dock tab, label `browser_<dockTabId>`, attached to the main window with `Window::add_child` (requires the `unstable` Tauri feature). Each has its own history; the data directory is `%APPDATA%\com.sb0n3.germanium\browser-profile`, isolated from app storage and IPC (browser labels are absent from capabilities). Only `http`, `https` and `about` navigation is allowed; `window.open` is denied. The UI positions the native webview from a placeholder's `getBoundingClientRect` via `browser_set_bounds`, hides it while Settings is open and on tab switch, and polls `browser_state` for the URL. Closing the dock tab calls `browser_close`.
 - Dock terminal (`terminal.rs`): interactive ConPTY sessions via `portable-pty` (`pty_open`, `pty_write`, `pty_resize`, `pty_close`); output streams over `pty://output` and is stored in memory only. Sessions live in `AppState.pty` and are not persisted across restarts. `terminal_run` remains as the one-shot PowerShell runner.
-- Git (`git.rs`): wraps the system `git.exe` with the project root as `-C`. Commands: `git_status` (porcelain v1), `git_diff`, `git_stage`, `git_unstage`, `git_commit`, `git_branches`, `git_checkout`, `git_restore`. The Git dock tab shows status/stage/commit/restore; branch switch and diff view are not wired into the UI yet.
+- Git (`git.rs`): wraps the system `git.exe` with the project root as `-C`. Commands: `git_status` (porcelain v1), `git_diff`, `git_stage`, `git_unstage`, `git_commit`, `git_branches`, `git_checkout`, `git_restore`. The Git dock tab has a branch switcher, stage-all, per-file stage/unstage/undo and an inline diff viewer.
 - Aero glass (`index.css`, `store.ts`): `backdrop-filter: blur(var(--aero-blur)) saturate(1.6)` on Aero chrome; `--aero-tint` and `--aero-blur` are set on `<html>` from `Settings в†’ General`.
 - Tray (`tray.rs`): `TrayIconBuilder::with_id("main")` with Show/Hide/Quit menu; window `CloseRequested` is prevented and the window hidden so background jobs (tasks scheduler, chats) keep running.
 - Sidebar conversations are draggable; folder headers and the unfiled area are drop targets calling `setConversationFolder`. `run_opencode` in `chat.rs` performs one request per step, reloads the conversation from `settings["opencode.steps.<requestId>"]`, persists tool steps with a `status` field via `db::set_message_steps`, and uses 12 s idle / 90 s tool timeouts. Only the OpenAI-compatible adapter uses it; others fall back to Classic. Checkpoints are not auto-resumed after restart.
 - Stepwise tool mode (`tools.executionMode`): 12 s stream-idle timeout, 90 s per-tool timeout, cancel checked before each tool; Classic uses 45 s / 300 s.
-- LSP (`lsp.rs`, 0.2.1.1): stdio JSON-RPC client with `Content-Length` framing, `initialize`/`initialized` handshake and a reader thread that caches `textDocument/publishDiagnostics`. One server per conversation, stored in `AppState.lsp`; presets rust-analyzer / typescript-language-server --stdio / pylsp, plus `settings["lsp.command"]` for a custom command. The Problems tab starts/stops it, opens up to 60 matching project files and renders cached diagnostics. There is no `didChange` yet and clicking a diagnostic opens the file, not the exact line.
+- LSP (`lsp.rs`, 0.2.1.1+): stdio JSON-RPC client with `Content-Length` framing, `initialize`/`initialized` handshake and a reader thread that caches `textDocument/publishDiagnostics`. One server per conversation, stored in `AppState.lsp`; presets rust-analyzer / typescript-language-server --stdio / pylsp, plus `settings["lsp.command"]` for a custom command. The Problems tab starts/stops it, opens up to 60 matching project files and renders cached diagnostics. `patch.rs` and the host write/edit tools call `lsp::did_change` for previously opened files, and clicking a diagnostic opens the file viewer at the exact line.
 - Verification (`verify.rs`): per-chat command in `settings["verify.command.<conversationId>"]`, global fallback `settings["verify.command"]`, run through PowerShell in the project root with a 300 s timeout. The `verify_run` agent tool and the Problems tab use it. Problems parses `file:line: message` output; it is not an LSP client.
 - Plans (`plan.rs`): per-chat JSON in `settings["plan.<conversationId>"]`; commands `plan_get`/`plan_set` and the `plan_update` agent tool. The Plan dock tab is a checkbox list, not a permission mode.
 - Default provider: `settings["chat.defaultProvider"]`, set in Settings в†’ Models, used only when creating new conversations. Existing conversations keep `conversations.provider_id`.
@@ -193,7 +193,7 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.1-3 RC2)
+## Current state (0.2.1.4)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
@@ -205,6 +205,7 @@ Release history:
 - **0.2.1.1** added a real stdio LSP client with presets and diagnostics in the Problems tab.
 - **0.2.1.2** added Classic/Stepwise tool execution modes and SSE stream idle timeouts for all three adapters.
 - **0.2.1.3 / RC2** added the experimental OpenCode-Variant mode, Aero glass, minimize-to-tray and folder drag & drop.
+- **0.2.1.4** added explicit reasoning-off handling, LSP `didChange`, the automatic verify/retry loop, go-to-line, Git branch/diff/stage-all UI, granular session/project permissions, OpenCode resume, `.gitignore`-aware listing with a polling watcher, WSL workspace selection and screenshot vision analysis.
 
 Tool execution modes in `tools.rs`:
 - `classic` вЂ” one streaming request, in-memory tool loop, 45 s idle / 300 s per tool.
@@ -215,21 +216,17 @@ Tool execution modes in `tools.rs`:
 
 | Version | Scope |
 |---------|-------|
-| **0.2.1** | Agent Workspace + UI refinements, LSP, tool modes, Aero glass, tray, folder drag & drop (shipped through RC2) |
+| **0.2.1** | Agent Workspace + UI refinements, LSP, tool modes, Aero glass, tray, folder drag & drop, permissions, watcher (shipped through 0.2.1.4) |
 | **0.2.2** | Android build (universal APK/AAB), Android SDK 25+ (planned) |
 
-### Remaining scope for 0.2.1
+### Still experimental in 0.2.1.4
 
-- Go-to-line in the file viewer when clicking an LSP diagnostic.
-- `didChange` after patches so LSP diagnostics refresh without a restart.
-- Automatic verify в†’ feed model в†’ fix в†’ retry loop with an iteration cap.
-- Git diff viewer, branch switching and stage-all.
-- Granular permissions (session/project/tool/command) and persistent agent sessions.
-- `.gitignore`-aware tree, filesystem watcher and Windows/WSL workspace switching.
-- Screenshot vision analysis for the GUI agent.
-- Full OpenCode parity for the experimental mode: parallel tool fibers, durable approvals and restart resume.
+- OpenCode-Variant has no parallel tool fibers and no Anthropic/Gemini path; it does resume from a persisted transcript after a restart.
+- Filesystem watching is a 5-second poll in the Files tab, not a native watcher.
+- Verification retry is capped at two rounds per request.
 
 ### Release process
 
 Installers: `src-tauri/target/release/bundle/nsis/Germanium_<version>_x64-setup.exe`.
 GitHub releases: `https://github.com/sb0n3333/Germanium-LLM/releases`. Each tag gets source archives automatically; attach the NSIS installer manually. Pre-releases are tagged with `-rcN` suffixes.
+

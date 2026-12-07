@@ -17,6 +17,7 @@ mod lsp;
 mod mcp;
 mod memory;
 mod patch;
+mod permissions;
 mod plan;
 mod sandbox;
 mod search;
@@ -190,6 +191,7 @@ pub fn run() {
             browser::browser_clear_profile,
             workspace::workspace_get,
             workspace::workspace_set_root,
+            workspace::workspace_wsl_roots,
             workspace::workspace_list,
             workspace::workspace_search,
             workspace::workspace_read,
@@ -221,6 +223,9 @@ pub fn run() {
             chat::send_chat,
             chat::cancel_chat,
             chat::confirm_tool,
+            permissions::list_permissions,
+            permissions::revoke_permission,
+            permissions::clear_session_permissions,
             image::generate_image,
         ])
         .run(tauri::generate_context!())

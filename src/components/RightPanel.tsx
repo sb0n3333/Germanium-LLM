@@ -690,6 +690,20 @@ export function FileViewerPanel({ tab }: { tab: DockTab }) {
 
   const lines = content?.replace(/\r\n/g, "\n").split("\n") ?? [];
   const shown = lines.slice(0, FILE_PREVIEW_LIMIT);
+  const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (!tab.line || content === null) return;
+    const target = Math.min(tab.line, shown.length);
+    const node = lineRefs.current[target];
+    if (!node) return;
+    const frame = requestAnimationFrame(() => {
+      node.scrollIntoView({ block: "center" });
+      node.classList.add("bg-[var(--accent-soft)]");
+      window.setTimeout(() => node.classList.remove("bg-[var(--accent-soft)]"), 1800);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [content, tab.line, shown.length]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -751,9 +765,19 @@ export function FileViewerPanel({ tab }: { tab: DockTab }) {
                 <div key={index}>{index + 1}</div>
               ))}
             </div>
-            <pre className="min-w-0 flex-1 whitespace-pre px-3 py-2 text-[var(--text)]">
-              {shown.join("\n")}
-            </pre>
+            <div className="min-w-0 flex-1 px-3 py-2 text-[var(--text)]">
+              {shown.map((line, index) => (
+                <div
+                  key={index}
+                  ref={(node) => {
+                    lineRefs.current[index + 1] = node;
+                  }}
+                  className="whitespace-pre transition-colors"
+                >
+                  {line || "\u00a0"}
+                </div>
+              ))}
+            </div>
           </div>
         )}
         {content !== null && lines.length > FILE_PREVIEW_LIMIT && (
@@ -1244,6 +1268,26 @@ export function FilesPanel({ tab }: { tab: DockTab }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, tab.id]);
 
+  // Lightweight filesystem watcher: poll the tree while the tab is visible so
+  // external edits and patches show up without a manual refresh.
+  useEffect(() => {
+    if (!activeId) return;
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      void (async () => {
+        try {
+          const info = await api.workspaceGet(activeId);
+          if (info.exists) {
+            setEntries(await api.workspaceList(activeId, null, 6));
+          }
+        } catch {
+          // keep the last tree on transient errors
+        }
+      })();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [activeId]);
+
   const pickRoot = async () => {
     const selected = await openFileDialog({
       directory: true,
@@ -1257,6 +1301,26 @@ export function FilesPanel({ tab }: { tab: DockTab }) {
         selected,
         globalRoot,
       );
+      setInfo(next);
+      if (activeId) setEntries(await api.workspaceList(activeId, null, 6));
+      setHits(null);
+      setError(null);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const pickWsl = async () => {
+    try {
+      const roots = await api.workspaceWslRoots();
+      const selected = await openFileDialog({
+        directory: true,
+        multiple: false,
+        title: t("workspace.wsl"),
+        defaultPath: roots[0],
+      });
+      if (typeof selected !== "string") return;
+      const next = await api.workspaceSetRoot(activeId, selected, globalRoot);
       setInfo(next);
       if (activeId) setEntries(await api.workspaceList(activeId, null, 6));
       setHits(null);
@@ -1316,6 +1380,14 @@ export function FilesPanel({ tab }: { tab: DockTab }) {
             title={t("workspace.choose")}
           >
             <FolderOpen size={14} />
+          </IconButton>
+          <IconButton
+            onClick={() => void pickWsl()}
+            disabled={!activeId}
+            className="h-7 w-7"
+            title={t("workspace.wsl")}
+          >
+            <Folder size={14} />
           </IconButton>
         </div>
         <div className="flex items-center gap-1.5">
@@ -1690,6 +1762,9 @@ export function GitPanel({ tab }: { tab: DockTab }) {
   const activeId = useStore((s) => s.activeId);
   const [files, setFiles] = useState<GitFile[]>([]);
   const [branch, setBranch] = useState("");
+  const [branches, setBranches] = useState<string[]>([]);
+  const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [diff, setDiff] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [verify, setVerify] = useState("");
   const [output, setOutput] = useState<string | null>(null);
@@ -1705,6 +1780,7 @@ export function GitPanel({ tab }: { tab: DockTab }) {
         api.verifyGet(activeId),
       ]);
       setFiles(status);
+      setBranches(info.branches);
       setBranch(info.current);
       setVerify(cmd);
       setOutput(null);
@@ -1733,11 +1809,48 @@ export function GitPanel({ tab }: { tab: DockTab }) {
     }
   };
 
+  const showDiff = async (path: string, staged: boolean) => {
+    if (!activeId) return;
+    setSelectedFile(path);
+    setBusy(true);
+    try {
+      setDiff(await api.gitDiff(activeId, path, staged));
+    } catch (err) {
+      setDiff(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border)] px-2 py-1.5">
         <GitBranch size={14} className="text-[var(--text-faint)]" />
-        <span className="font-mono text-[11px] text-[var(--text-muted)]">{branch || "—"}</span>
+        <Select
+          value={branch}
+          onChange={(event) => {
+            const next = event.target.value;
+            if (activeId && next && next !== branch) {
+              void act(() => api.gitCheckout(activeId, next));
+            }
+          }}
+          className="h-7 text-[11px]"
+          autoWidth
+          minWidth={90}
+          maxWidth={180}
+        >
+          {(branches.length ? branches : [branch]).filter(Boolean).map((name) => (
+            <option key={name} value={name}>{name}</option>
+          ))}
+        </Select>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={!files.length || busy}
+          onClick={() => void act(() => api.gitStage(activeId!, files.map((file) => file.path)))}
+        >
+          {t("git.stageAll")}
+        </Button>
         <IconButton onClick={() => void load()} className="h-7 w-7" title={t("workspace.refresh")}>
           <RotateCw size={13} className={busy ? "animate-spin" : undefined} />
         </IconButton>
@@ -1749,9 +1862,13 @@ export function GitPanel({ tab }: { tab: DockTab }) {
             <span className="w-5 shrink-0 font-mono text-[10px] text-[var(--text-faint)]">
               {file.index}{file.worktree}
             </span>
-            <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-[var(--text-muted)]" title={file.path}>
+            <button
+              onClick={() => void showDiff(file.path, file.index !== " " && file.worktree === " ")}
+              className="min-w-0 flex-1 truncate text-left font-mono text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text)]"
+              title={file.path}
+            >
               {file.path}
-            </span>
+            </button>
             {file.worktree === " " ? (
               <button onClick={() => void act(() => api.gitUnstage(activeId!, [file.path]))} className="text-[10px] text-[var(--accent)]">
                 unstage
@@ -1768,6 +1885,20 @@ export function GitPanel({ tab }: { tab: DockTab }) {
         ))}
         {files.length === 0 && (
           <p className="px-2 py-4 text-center text-[11.5px] text-[var(--text-faint)]">clean</p>
+        )}
+        {diff !== null && (
+          <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--code-bg)] p-2">
+            <div className="mb-1 flex items-center gap-2">
+              <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--text-muted)]">{selectedFile}</span>
+              <button
+                onClick={() => { setDiff(null); setSelectedFile(null); }}
+                className="text-[10px] text-[var(--text-faint)] hover:text-[var(--text)]"
+              >
+                {t("git.close")}
+              </button>
+            </div>
+            <pre className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-[var(--text)]">{diff || "—"}</pre>
+          </div>
         )}
       </div>
       <div className="shrink-0 space-y-1.5 border-t border-[var(--border)] p-2">
@@ -2026,7 +2157,7 @@ export function ProblemsPanel({ tab }: { tab: DockTab }) {
         {lspOn && lspDiags.map((diag, index) => (
           <button
             key={`lsp-${index}`}
-            onClick={() => openTab("file", { path: diag.path, title: diag.path.split(/[\\/]/).pop() ?? diag.path })}
+            onClick={() => openTab("file", { path: diag.path, title: diag.path.split(/[\\/]/).pop() ?? diag.path, line: diag.line })}
             className="flex w-full items-start gap-2 rounded-md px-2 py-1 text-left hover:bg-[var(--bg-hover)]"
             title={`${diag.path}:${diag.line}:${diag.character}`}
           >
@@ -2051,7 +2182,7 @@ export function ProblemsPanel({ tab }: { tab: DockTab }) {
           <button
             key={index}
             onClick={() => {
-              if (problem.file) openTab("file", { path: problem.file, title: problem.file.split(/[\\/]/).pop() ?? problem.file });
+              if (problem.file) openTab("file", { path: problem.file, title: problem.file.split(/[\\/]/).pop() ?? problem.file, line: problem.line });
             }}
             className="flex w-full items-start gap-2 rounded-md px-2 py-1 text-left hover:bg-[var(--bg-hover)]"
           >
