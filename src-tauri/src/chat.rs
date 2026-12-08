@@ -1793,6 +1793,27 @@ impl StreamJob {
         );
     }
 
+    /// Store a reasoning or intermediate-text segment in execution order so the
+    /// UI can render the run as a timeline instead of three merged blobs.
+    fn record_segment(&self, kind: &str, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if let Ok(mut steps) = self.steps.lock() {
+            steps.push(MessageStep {
+                kind: kind.to_string(),
+                name: String::new(),
+                args: String::new(),
+                output: text.chars().take(4000).collect(),
+                denied: false,
+                duration_ms: None,
+                diff: None,
+                status: "completed".to_string(),
+            });
+        }
+    }
+
     fn finish(&self, message: Message, cancelled: bool) {
         let _ = self.app.emit(
             EVT_DONE,
@@ -3301,6 +3322,9 @@ async fn finish_native(
     usage_output: i64,
     cancelled: bool,
 ) -> Result<(), String> {
+    // The final round's reasoning belongs after the last tool row.
+    job.record_segment("reasoning", &thinking);
+
     let has_content = !content.trim().is_empty();
     let has_thinking = !thinking.trim().is_empty();
     let steps = job.take_steps();
@@ -3634,6 +3658,9 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
             break;
         }
 
+        job.record_segment("reasoning", &thinking);
+        job.record_segment("text", &content);
+
         let mut assistant_blocks = Vec::new();
         // Thinking blocks go first and carry their signature; without them the
         // follow-up turn with tool_result is rejected by the API.
@@ -3933,6 +3960,9 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
             final_thinking = thinking;
             break;
         }
+
+        job.record_segment("reasoning", &thinking);
+        job.record_segment("text", &content);
 
         let mut model_parts = Vec::new();
         if !content.is_empty() {
@@ -4674,6 +4704,9 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             final_thinking = thinking;
             break;
         }
+
+        job.record_segment("reasoning", &thinking);
+        job.record_segment("text", &content);
 
         let assistant_calls: Vec<Value> = resolved
             .iter()

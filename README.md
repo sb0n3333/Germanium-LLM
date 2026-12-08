@@ -2,7 +2,7 @@
 
 Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.1.6 - beta
+- **Version:** 0.2.1.7 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
@@ -235,6 +235,12 @@ prices and categories are applied automatically. You can also add any model manu
 - **Aero glass**: Windows 7-style blurred, translucent chrome with configurable blur radius and tint in Settings → General.
 - **Minimize to tray**: closing hides the window to the tray; Show/Hide/Quit menu and left-click toggle; background tasks continue.
 - **Drag & drop chats into folders**, and drop onto the unfiled area to unfile.
+
+### Shipped in 0.2.1.7
+
+- **Agent timeline**: reasoning, intermediate replies and every tool call now render in execution order as a vertical stack instead of one grouped "used N tools" card. Each step keeps its arguments, output, diff and status.
+- **Scrolling**: the chat only follows the stream while you are pinned to the bottom. Scrolling up to read history is no longer interrupted by new tokens; the jump button returns to the live edge.
+- **Model picker**: the model menu opens in a portal above the whole window, so it no longer merges with the preset cards, and clicks reach only the menu. Arrow keys, Home/End, Tab/Enter and Escape work; it opens upwards when there is no room below.
 
 ### Shipped in 0.2.1.6
 

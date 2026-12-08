@@ -693,6 +693,7 @@
   "steps.group.memory": "memory",
   "steps.group.mcp": "MCP",
   "steps.group.other": "other",
+  "steps.thought": "Thought",
   "steps.tool.web_search": "Web search",
   "steps.tool.read_url": "Read URL",
   "steps.tool.run_shell": "Shell",

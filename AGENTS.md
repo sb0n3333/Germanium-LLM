@@ -142,7 +142,7 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 - DB: `%APPDATA%\com.sb0n3.germanium\germanium.db`
 - Messages form a tree via `messages.parent_id`; `conversations.active_leaf_id` points at the active branch. `db::list_message_path` returns the active rootв†’leaf path; `switch_branch` and `fork_conversation` operate on that tree.
 - Per-reply metrics live on assistant messages: `input_tokens`, `output_tokens`, `duration_ms` (total request) and `ttft_ms` (time to first token). tok/s is computed in the UI as output / (duration в€’ ttft).
-- Agent steps live on `messages.steps_json` as an array of `{kind, name, args, output, denied, durationMs, diff}`; args/output are trimmed to ~300 chars and diff lines to 200. `messages.reasoning_ms` stores how long the reasoning phase lasted. `chat.rs` collects steps through `emit_tool_result` and persists them with `insert_message_full`; `chat://tool-result` feeds the live UI.
+- Agent steps live on `messages.steps_json` as an array of `{kind, name, args, output, denied, durationMs, diff, status}`; args/output are trimmed to ~300 chars and diff lines to 200. `kind` is `tool` for tool calls, `reasoning` for a round's thinking and `text` for an intermediate reply said before tool calls; the UI renders them in array order as the agent timeline. `messages.reasoning_ms` stores how long the reasoning phase lasted. `chat.rs` collects steps through `emit_tool_result` and persists them with `insert_message_full`; `chat://tool-result` feeds the live UI.
 - Assistant messages also store `model` and `provider_id`; the UI shows the model that produced each message, falling back to the conversation model for older rows.
 - Compaction: `summary_upto_id` marks the last compacted message on the active path (timestamps remain for legacy fallback). Compaction goes through `complete::complete`, so it works for all provider adapters.
 - Background tasks: `tasks` (title, prompt, optional provider/model, schedule kind manual/interval/daily, next_run_at) and `task_runs` (status, output, error). A tokio loop in `tasks::start_scheduler` checks every 30 s. Scheduled and manual runs use `complete.rs` without tools, so dangerous actions are unavailable by design.
@@ -193,7 +193,7 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.1.6)
+## Current state (0.2.1.7)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
@@ -208,6 +208,7 @@ Release history:
 - **0.2.1.4** added explicit reasoning-off handling, LSP `didChange`, the automatic verify/retry loop, go-to-line, Git branch/diff/stage-all UI, granular session/project permissions, OpenCode resume, `.gitignore`-aware listing with a polling watcher, WSL workspace selection and screenshot vision analysis.
 - **0.2.1.5** was a reliability pass: agent turns always end with text (final tools-disabled request), tool-call arguments are normalised before replay, streaming has separate idle timeouts, tool output is capped by the model context window, and import/restore/backup/checkpoint/junction/symlink data-safety holes were closed.
 - **0.2.1.6** lets the inline editor add and remove attachments, counts only text characters in the 500,000-character attachment hint, adds the tools-disabled final answer to the Anthropic and Gemini adapters, and validates the dialog text-file helpers.
+- **0.2.1.7** renders an agent run as an execution-order timeline (`reasoning`, intermediate `text` and `tool` entries in `steps_json`) instead of grouped cards, stops auto-scrolling when the user reads history, and moves the model picker into a portal with keyboard navigation so it cannot be covered by the preset grid.
 
 Tool execution modes in `tools.rs`:
 - `classic` вЂ” one streaming request, in-memory tool loop, 45 s idle / 300 s per tool.
@@ -218,10 +219,10 @@ Tool execution modes in `tools.rs`:
 
 | Version | Scope |
 |---------|-------|
-| **0.2.1** | Agent Workspace + UI refinements, LSP, tool modes, Aero glass, tray, folder drag & drop, permissions, watcher (shipped through 0.2.1.6) |
+| **0.2.1** | Agent Workspace + UI refinements, LSP, tool modes, Aero glass, tray, folder drag & drop, permissions, watcher (shipped through 0.2.1.7) |
 | **0.2.2** | Android build (universal APK/AAB), Android SDK 25+ (planned) |
 
-### Still experimental in 0.2.1.6
+### Still experimental in 0.2.1.7
 
 - OpenCode-Variant has no parallel tool fibers and no Anthropic/Gemini path; it does resume from a persisted transcript after a restart.
 - Filesystem watching is a 5-second poll in the Files tab, not a native watcher.

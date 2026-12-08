@@ -693,6 +693,7 @@
   "steps.group.memory": "Память",
   "steps.group.mcp": "MCP",
   "steps.group.other": "Прочее",
+  "steps.thought": "Мысль",
   "steps.tool.web_search": "Веб-поиск",
   "steps.tool.read_url": "Чтение URL",
   "steps.tool.run_shell": "Оболочка",

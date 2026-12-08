@@ -170,7 +170,67 @@ type Streaming = {
   /// Non-tool phase shown while the backend works (e.g. "verify").
   phase: string | null;
   reloadOnDone?: boolean;
+  /// Ordered reasoning / text / tool entries, used for the live timeline.
+  timeline: TimelineItem[];
 };
+
+export type TimelineItem =
+  | {
+      kind: "reasoning";
+      text: string;
+      startedAt: number | null;
+      durationMs: number | null;
+    }
+  | { kind: "text"; text: string }
+  | { kind: "tool"; step: ToolStep };
+
+/// Freeze the duration of the reasoning entry that just ended.
+function finalizeTimeline(items: TimelineItem[]): TimelineItem[] {
+  const last = items[items.length - 1];
+  if (
+    last?.kind === "reasoning" &&
+    last.durationMs == null &&
+    last.startedAt != null
+  ) {
+    const next = items.slice();
+    next[next.length - 1] = {
+      ...last,
+      durationMs: Math.max(0, Date.now() - last.startedAt),
+    };
+    return next;
+  }
+  return items;
+}
+
+function appendTimelineText(
+  items: TimelineItem[],
+  delta: string,
+): TimelineItem[] {
+  const base = finalizeTimeline(items);
+  const last = base[base.length - 1];
+  if (last?.kind === "text") {
+    const next = base.slice();
+    next[next.length - 1] = { ...last, text: last.text + delta };
+    return next;
+  }
+  return [...base, { kind: "text", text: delta }];
+}
+
+function appendTimelineReasoning(
+  items: TimelineItem[],
+  delta: string,
+): TimelineItem[] {
+  const last = items[items.length - 1];
+  if (last?.kind === "reasoning") {
+    const next = items.slice();
+    next[next.length - 1] = { ...last, text: last.text + delta };
+    return next;
+  }
+  return [
+    ...finalizeTimeline(items),
+    { kind: "reasoning", text: delta, startedAt: Date.now(), durationMs: null },
+  ];
+}
 
 export type ToolStepPayload = {
   callId: string;
@@ -1655,6 +1715,7 @@ export const useStore = create<Store>((set, get) => ({
         text: "",
         reasoning: "",
         steps: [],
+        timeline: [],
         reasoningStartedAt: null,
         reasoningMs: null,
         phase: null,
@@ -1760,6 +1821,7 @@ export const useStore = create<Store>((set, get) => ({
         text: "",
         reasoning: "",
         steps: [],
+        timeline: [],
         reasoningStartedAt: null,
         reasoningMs: null,
         phase: null,
@@ -1906,6 +1968,7 @@ export const useStore = create<Store>((set, get) => ({
         streaming: {
           ...s.streaming,
           text: s.streaming.text + delta,
+          timeline: appendTimelineText(s.streaming.timeline, delta),
           reasoningMs:
             s.streaming.reasoningMs ??
             (started != null ? Date.now() - started : null),
@@ -1930,6 +1993,7 @@ export const useStore = create<Store>((set, get) => ({
         streaming: {
           ...s.streaming,
           reasoning: s.streaming.reasoning + delta,
+          timeline: appendTimelineReasoning(s.streaming.timeline, delta),
           reasoningStartedAt:
             s.streaming.reasoningStartedAt ?? Date.now(),
         },
@@ -1940,21 +2004,23 @@ export const useStore = create<Store>((set, get) => ({
   addToolStep: (step) => {
     set((s) => {
       if (!s.streaming) return {};
+      const item: ToolStep = {
+        kind: "tool",
+        name: step.name,
+        args: step.arguments,
+        output: step.output,
+        denied: step.denied,
+        durationMs: step.durationMs,
+        diff: step.diff,
+      };
       return {
         streaming: {
           ...s.streaming,
-          steps: [
-            ...s.streaming.steps,
-            {
-              kind: "tool",
-              name: step.name,
-              args: step.arguments,
-              output: step.output,
-              denied: step.denied,
-              durationMs: step.durationMs,
-              diff: step.diff,
-            },
-          ],
+          steps: [...s.streaming.steps, item],
+          timeline: finalizeTimeline([
+            ...s.streaming.timeline,
+            { kind: "tool", step: item },
+          ]),
         },
       };
     });

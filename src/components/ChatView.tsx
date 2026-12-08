@@ -4,7 +4,6 @@ import {
   BookOpen,
   Brain,
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -37,6 +36,7 @@ import {
   useChatModels,
   useStore,
   type QueuedMessage,
+  type TimelineItem,
 } from "../store";
 import { Markdown } from "./Markdown";
 import { ModelPicker } from "./ModelPicker";
@@ -146,6 +146,7 @@ export function ChatView() {
   )?.kind;
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
 
   const isStreamingHere = streaming?.conversationId === active?.id;
@@ -153,8 +154,23 @@ export function ChatView() {
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [messages.length, streaming?.text, streaming?.reasoning, active?.id]);
+    // Only follow the stream while the user is pinned to the bottom. Reading
+    // back through the history must never be yanked down by a new token.
+    if (!stickRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [
+    messages.length,
+    streaming?.text,
+    streaming?.reasoning,
+    streaming?.timeline?.length,
+  ]);
+
+  useEffect(() => {
+    stickRef.current = true;
+    setShowJump(false);
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [active?.id]);
 
   useEffect(() => {
     if (!pendingMessageId) return;
@@ -332,6 +348,7 @@ export function ChatView() {
         onScroll={(e) => {
           const el = e.currentTarget;
           const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+          stickRef.current = distance < 120;
           setShowJump(distance > 240);
         }}
         className="relative flex-1 overflow-y-auto"
@@ -419,7 +436,7 @@ export function ChatView() {
               modelName={active.model ?? undefined}
               steps={streaming?.steps ?? []}
               reasoningMs={streaming?.reasoningMs ?? null}
-              reasoningStartedAt={streaming?.reasoningStartedAt ?? null}
+              timeline={streaming?.timeline ?? []}
               phase={streaming?.phase ?? null}
             />
           )}
@@ -428,6 +445,8 @@ export function ChatView() {
         {showJump && (
           <button
             onClick={() => {
+              stickRef.current = true;
+              setShowJump(false);
               scrollRef.current?.scrollTo({
                 top: scrollRef.current.scrollHeight,
                 behavior: "smooth",
@@ -454,7 +473,10 @@ export function ChatView() {
         }
         onRemoveQueued={removeQueued}
         onClearQueue={clearQueue}
-        onSend={(v, files) => void sendMessage(v, files)}
+        onSend={(v, files) => {
+          stickRef.current = true;
+          void sendMessage(v, files);
+        }}
         onRemember={(text) => void rememberFact(text)}
         onStop={() => void stopStreaming()}
         onCommand={(command) => {
@@ -1165,28 +1187,12 @@ function ToolConfirmCard() {
   );
 }
 
-const TOOL_GROUPS: Record<string, string[]> = {
-  reading: ["host_read_file", "host_list_files", "read_url"],
-  search: ["web_search", "memory_search"],
-  shell: ["run_shell", "host_run"],
-  edit: ["host_write_file", "host_edit_file"],
-  memory: ["memory_save", "memory_list", "memory_delete"],
-};
-
 function toolLabel(name: string, t: (key: string) => string): string {
   if (name.startsWith("mcp__")) {
     const rest = name.split("__").slice(2).join("__");
     return rest || name;
   }
   return t(`steps.tool.${name}`);
-}
-
-function toolGroup(name: string): string {
-  if (name.startsWith("mcp__")) return "mcp";
-  for (const [group, names] of Object.entries(TOOL_GROUPS)) {
-    if (names.includes(name)) return group;
-  }
-  return "other";
 }
 
 function ReasoningBlock({
@@ -1216,10 +1222,10 @@ function ReasoningBlock({
   const heading =
     seconds != null
       ? t("chat.thoughtFor", { n: Math.max(1, Math.round(seconds)) })
-      : t("chat.reasoning");
+      : t("steps.thought");
 
   return (
-    <details className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--bg-elev-2)] px-3 py-2">
+    <details className="rounded-lg border border-[var(--border)] bg-[var(--bg-elev-2)] px-3 py-2">
       <summary className="flex cursor-pointer items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-muted)]">
         <Clock size={12} />
         {heading}
@@ -1306,47 +1312,77 @@ function StepRow({ step }: { step: ToolStep }) {
   );
 }
 
-function ToolSteps({ steps }: { steps: ToolStep[] }) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  if (steps.length === 0) return null;
-
-  const counts = new Map<string, number>();
-  for (const step of steps) {
-    const group = toolGroup(step.name);
-    counts.set(group, (counts.get(group) ?? 0) + 1);
-  }
-  const summary = [...counts.entries()]
-    .map(
-      ([group, count]) =>
-        `${count} ${t(`steps.group.${group}`)}`,
-    )
-    .join(", ");
-
+function Timeline({ items, live }: { items: TimelineItem[]; live: boolean }) {
+  if (items.length === 0) return null;
   return (
-    <div className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--bg-elev-2)] px-3 py-2">
-      <button
-        onClick={() => setOpen((value) => !value)}
-        className="flex w-full items-center gap-1.5 text-left text-[11.5px] font-medium text-[var(--text-muted)]"
-      >
-        <Wrench size={12} />
-        <span className="min-w-0 flex-1 truncate">
-          {t("steps.used")}: {summary}
-        </span>
-        <ChevronDown
-          size={13}
-          className={cx("transition-transform", open && "rotate-180")}
-        />
-      </button>
-      {open && (
-        <div className="mt-2 space-y-1.5">
-          {steps.map((step, index) => (
-            <StepRow key={index} step={step} />
-          ))}
-        </div>
-      )}
+    <div className="mb-3 flex flex-col gap-1.5">
+      {items.map((item, index) => {
+        if (item.kind === "reasoning") {
+          return (
+            <ReasoningBlock
+              key={index}
+              thinking={item.text}
+              reasoningMs={item.durationMs}
+              startedAt={item.startedAt}
+            />
+          );
+        }
+        if (item.kind === "text") {
+          return (
+            <div
+              key={index}
+              className={cx(
+                "text-[14px] leading-[1.6]",
+                live && index === items.length - 1 && "stream-live",
+              )}
+            >
+              <Markdown content={item.text} />
+            </div>
+          );
+        }
+        return <StepRow key={index} step={item.step} />;
+      })}
     </div>
   );
+}
+
+/// Older messages stored one reasoning blob plus tool steps. Rebuild the same
+/// vertical shape so saved replies look identical to live ones.
+function messageTimeline(
+  steps: ToolStep[],
+  thinking: string | null,
+  reasoningMs: number | null,
+): TimelineItem[] {
+  const ordered = steps.some(
+    (step) => step.kind === "reasoning" || step.kind === "text",
+  );
+  if (ordered) {
+    return steps.map((step): TimelineItem => {
+      if (step.kind === "reasoning") {
+        return {
+          kind: "reasoning",
+          text: step.output,
+          startedAt: null,
+          durationMs: step.durationMs ?? null,
+        };
+      }
+      if (step.kind === "text") {
+        return { kind: "text", text: step.output };
+      }
+      return { kind: "tool", step };
+    });
+  }
+  const items: TimelineItem[] = [];
+  if (thinking?.trim()) {
+    items.push({
+      kind: "reasoning",
+      text: thinking,
+      startedAt: null,
+      durationMs: reasoningMs,
+    });
+  }
+  for (const step of steps) items.push({ kind: "tool", step });
+  return items;
 }
 
 function Bubble({
@@ -1358,8 +1394,8 @@ function Bubble({
   streaming = false,
   modelName,
   steps,
+  timeline,
   reasoningMs,
-  reasoningStartedAt,
   phase = null,
 }: {
   message?: Message;
@@ -1370,8 +1406,8 @@ function Bubble({
   streaming?: boolean;
   modelName?: string;
   steps?: ToolStep[];
+  timeline?: TimelineItem[];
   reasoningMs?: number | null;
-  reasoningStartedAt?: number | null;
   phase?: string | null;
 }) {
   const { t } = useI18n();
@@ -1401,6 +1437,12 @@ function Bubble({
   const actualSteps = steps ?? message?.steps ?? [];
   const actualReasoningMs =
     reasoningMs !== undefined ? reasoningMs : message?.reasoningMs ?? null;
+
+  const timelineItems =
+    streaming && timeline && timeline.length > 0
+      ? timeline
+      : messageTimeline(actualSteps, actualThinking, actualReasoningMs);
+  const timelineHasText = timelineItems.some((item) => item.kind === "text");
 
   const isUser = actualRole === "user";
 
@@ -1583,16 +1625,8 @@ function Bubble({
           </div>
         )}
 
-        {!isUser && actualThinking && (
-          <ReasoningBlock
-            thinking={actualThinking}
-            reasoningMs={actualReasoningMs}
-            startedAt={reasoningStartedAt}
-          />
-        )}
-
-        {!isUser && actualSteps.length > 0 && (
-          <ToolSteps steps={actualSteps} />
+        {!isUser && timelineItems.length > 0 && (
+          <Timeline items={timelineItems} live={streaming} />
         )}
 
         {isEditing ? (
@@ -1683,10 +1717,10 @@ function Bubble({
           <div className="whitespace-pre-wrap text-[14px] leading-[1.6]">
             {actualContent}
           </div>
-        ) : actualContent ? (
+        ) : actualContent && (!streaming || !timelineHasText) ? (
           <div className={streaming ? "stream-live" : ""}><Markdown content={actualContent} /></div>
         ) : streaming ? (
-          phase ? (
+          timelineHasText ? null : phase ? (
             <span className="flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
               {t(`chat.phase.${phase}`) === `chat.phase.${phase}`
@@ -1705,7 +1739,7 @@ function Bubble({
           </span>
         )}
 
-        {streaming && actualContent && (
+        {streaming && (actualContent || timelineHasText) && (
           <span className="cursor-blink ml-0.5 inline-block" />
         )}
 
