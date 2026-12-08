@@ -160,11 +160,23 @@ function GeneralTab() {
   const globalPrompt = useStore((s) => s.globalPrompt);
   const saveGlobalPrompt = useStore((s) => s.saveGlobalPrompt);
   const [promptDraft, setPromptDraft] = useState(globalPrompt);
+  const [promptMode, setPromptMode] = useState("full");
+  const [promptContext, setPromptContext] = useState(true);
   const avatarRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setPromptDraft(globalPrompt);
   }, [globalPrompt]);
+
+  useEffect(() => {
+    void api
+      .getPromptPolicy()
+      .then((policy) => {
+        setPromptMode(policy.mode);
+        setPromptContext(policy.context);
+      })
+      .catch(() => undefined);
+  }, []);
 
   const themes: { value: Theme; label: string }[] = [
     { value: "dark", label: t("settings.themeDark") },
@@ -346,6 +358,35 @@ function GeneralTab() {
         </Field>
         <p className="text-[11.5px] leading-relaxed text-[var(--text-faint)]">
           {t("settings.customPromptHint")}
+        </p>
+        <Field label={t("prompt.mode")}>
+          <Select
+            value={promptMode}
+            onChange={(e) => {
+              const value = e.target.value;
+              setPromptMode(value);
+              void api.setPromptPolicy(value, promptContext);
+            }}
+          >
+            <option value="full">{t("prompt.modeFull")}</option>
+            <option value="noBase">{t("prompt.modeNoBase")}</option>
+            <option value="custom">{t("prompt.modeCustom")}</option>
+          </Select>
+        </Field>
+        <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-muted)]">
+          <input
+            type="checkbox"
+            checked={promptContext}
+            onChange={(e) => {
+              setPromptContext(e.target.checked);
+              void api.setPromptPolicy(promptMode, e.target.checked);
+            }}
+            className="h-3.5 w-3.5 accent-[var(--accent)]"
+          />
+          {t("prompt.includeContext")}
+        </label>
+        <p className="text-[11.5px] leading-relaxed text-[var(--text-faint)]">
+          {t("prompt.modeHint")}
         </p>
         <div className="flex flex-wrap gap-2">
           <Button

@@ -171,6 +171,9 @@ export type DiffStat = {
   lines: string[];
 };
 
+export type PromptPolicy = { mode: string; context: boolean };
+export type ChatPromptPolicy = { mode: string | null; context: boolean | null };
+
 export type ToolStep = {
   kind: string;
   name: string;
@@ -666,6 +669,17 @@ export const api = {
   getCustomPrompt: () => invoke<string>("get_custom_prompt"),
   setCustomPrompt: (prompt: string) =>
     invoke<void>("set_custom_prompt", { prompt }),
+  getPromptPolicy: () => invoke<PromptPolicy>("get_prompt_policy"),
+  setPromptPolicy: (mode: string, context: boolean) =>
+    invoke<void>("set_prompt_policy", { mode, context }),
+  getConversationPromptPolicy: (id: string) =>
+    invoke<ChatPromptPolicy>("get_conversation_prompt_policy", { id }),
+  setConversationPromptPolicy: (
+    id: string,
+    mode: string | null,
+    context: boolean | null,
+  ) =>
+    invoke<void>("set_conversation_prompt_policy", { id, mode, context }),
   setConversationPrompt: (id: string, prompt: string) =>
     invoke<void>("set_conversation_prompt", { id, prompt }),
   getToolSettings: () => invoke<ToolSettings>("get_tool_settings"),

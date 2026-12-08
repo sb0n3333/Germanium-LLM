@@ -3,7 +3,7 @@ import { X } from "lucide-react";
 import { api, type PermissionEntry } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useStore } from "../store";
-import { Button, IconButton, Input, Select } from "./ui";
+import { Button, IconButton, Input, Select, Textarea } from "./ui";
 
 const TOOLS = [
   ["webSearch", "tools.webSearch"],
@@ -42,6 +42,11 @@ export function ChatSettingsModal() {
   const [tags, setTags] = useState("");
   const [temp, setTemp] = useState<number | null>(null);
   const [permissions, setPermissions] = useState<PermissionEntry[]>([]);
+  const [policy, setPolicy] = useState<{ mode: string; context: string }>({
+    mode: "",
+    context: "",
+  });
+  const [promptDraft, setPromptDraft] = useState(conv?.customPrompt ?? "");
 
   const reloadPermissions = async () => {
     if (!id) return;
@@ -69,7 +74,38 @@ export function ChatSettingsModal() {
     setTemp(conv?.temperature ?? null);
   }, [conv?.id, conv?.tags, conv?.temperature]);
 
+  useEffect(() => {
+    if (!id) return;
+    void api
+      .getConversationPromptPolicy(id)
+      .then((value) =>
+        setPolicy({
+          mode: value.mode ?? "",
+          context: value.context == null ? "" : value.context ? "1" : "0",
+        }),
+      )
+      .catch(() => undefined);
+  }, [id]);
+
+  useEffect(() => {
+    setPromptDraft(conv?.customPrompt ?? "");
+  }, [conv?.id, conv?.customPrompt]);
+
   if (!id || !conv) return null;
+
+  const savePrompt = async () => {
+    await api.setConversationPrompt(conv.id, promptDraft);
+    void useStore.getState().refreshConversations();
+  };
+
+  const savePolicy = (next: { mode: string; context: string }) => {
+    setPolicy(next);
+    void api.setConversationPromptPolicy(
+      id,
+      next.mode || null,
+      next.context === "" ? null : next.context === "1",
+    );
+  };
 
   let overrides: Record<string, boolean> = {};
   try {
@@ -127,6 +163,71 @@ export function ChatSettingsModal() {
                 </Button>
               ))}
             </div>
+          </section>
+
+          <section className="space-y-2">
+            <label className="block space-y-1">
+              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("prompt.mode")}
+              </span>
+              <Select
+                value={policy.mode}
+                onChange={(e) =>
+                  savePolicy({ ...policy, mode: e.target.value })
+                }
+                className="w-full"
+              >
+                <option value="">{t("prompt.inherit")}</option>
+                <option value="full">{t("prompt.modeFull")}</option>
+                <option value="noBase">{t("prompt.modeNoBase")}</option>
+                <option value="custom">{t("prompt.modeCustom")}</option>
+              </Select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("prompt.custom")}
+              </span>
+              <Textarea
+                value={promptDraft}
+                onChange={(e) => setPromptDraft(e.target.value)}
+                rows={4}
+                placeholder={t("prompt.customPlaceholder")}
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => void savePrompt()}
+                disabled={
+                  promptDraft.trim() === (conv.customPrompt ?? "").trim()
+                }
+              >
+                {t("common.save")}
+              </Button>
+              <p className="min-w-0 flex-1 text-[11px] leading-relaxed text-[var(--text-faint)]">
+                {t("prompt.customHint")}
+              </p>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                {t("prompt.includeContext")}
+              </span>
+              <Select
+                value={policy.context}
+                onChange={(e) =>
+                  savePolicy({ ...policy, context: e.target.value })
+                }
+                className="w-full"
+              >
+                <option value="">{t("prompt.inherit")}</option>
+                <option value="1">{t("prompt.contextOn")}</option>
+                <option value="0">{t("prompt.contextOff")}</option>
+              </Select>
+            </label>
+            <p className="text-[11px] leading-relaxed text-[var(--text-faint)]">
+              {t("prompt.modeHint")}
+            </p>
           </section>
 
           <section className="grid grid-cols-2 gap-2">

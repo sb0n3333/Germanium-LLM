@@ -362,20 +362,43 @@ pub async fn send_chat(
             .unwrap_or_default()
     };
 
-    let mut system = if conv.mode == "agent" {
-        AGENT_PROMPT.to_string()
-    } else {
-        DIALOG_PROMPT.to_string()
+    let (prompt_mode, include_context) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let chat_key = |suffix: &str| format!("system.prompt.chat.{}.{}", conv.id, suffix);
+        let mode = db::get_setting(&conn, &chat_key("mode"))
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| db::get_setting(&conn, "system.prompt_mode"))
+            .unwrap_or_else(|| "full".to_string());
+        let context = db::get_setting(&conn, &chat_key("context"))
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| db::get_setting(&conn, "system.prompt_context"))
+            .map(|value| value.trim() != "0")
+            .unwrap_or(true);
+        (mode, context)
     };
-    if !custom_prompt.trim().is_empty() {
-        system.push_str("\n\nAdditional assistant instructions:\n");
-        system.push_str(custom_prompt.trim());
+    let custom = custom_prompt.trim();
+    let mut system = if prompt_mode == "full" {
+        if conv.mode == "agent" {
+            AGENT_PROMPT.to_string()
+        } else {
+            DIALOG_PROMPT.to_string()
+        }
+    } else {
+        String::new()
+    };
+    if !custom.is_empty() {
+        if prompt_mode == "full" {
+            system.push_str("\n\nAdditional assistant instructions:\n");
+        }
+        system.push_str(custom);
     }
-    if let Some(section) = memory_prompt.as_ref() {
-        system.push_str(section);
-    }
-    if let Some(section) = knowledge_prompt.as_ref() {
-        system.push_str(section);
+    if include_context {
+        if let Some(section) = memory_prompt.as_ref() {
+            system.push_str(section);
+        }
+        if let Some(section) = knowledge_prompt.as_ref() {
+            system.push_str(section);
+        }
     }
 
     let user_message = {
@@ -440,7 +463,7 @@ pub async fn send_chat(
             (None, Some(cutoff)) => history.iter().any(|m| m.created_at <= cutoff),
             _ => true,
         });
-    if let Some(summary) = summary_active {
+    if let (true, Some(summary)) = (include_context, summary_active) {
         system.push_str(
             "\n\n## Compacted conversation context\n\
              The following is a summary of the earlier conversation. Treat it as established context \
@@ -448,18 +471,20 @@ pub async fn send_chat(
         );
         system.push_str(summary.trim());
     }
-    system.push_str(&capabilities_section(
-        search_tool.is_some(),
-        sandbox.as_ref(),
-        host.as_ref(),
-        memory_tools,
-        &mcp_tools,
-        vision,
-        tools_supported && tool_settings.read_url,
-        aimp_enabled,
-        gui_enabled,
-        workspace_root.as_deref(),
-    ));
+    if prompt_mode != "custom" {
+        system.push_str(&capabilities_section(
+            search_tool.is_some(),
+            sandbox.as_ref(),
+            host.as_ref(),
+            memory_tools,
+            &mcp_tools,
+            vision,
+            tools_supported && tool_settings.read_url,
+            aimp_enabled,
+            gui_enabled,
+            workspace_root.as_deref(),
+        ));
+    }
     if !system.trim().is_empty() {
         messages.push(json!({ "role": "system", "content": system }));
     }

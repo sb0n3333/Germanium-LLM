@@ -1033,6 +1033,86 @@ pub fn set_conversation_prompt(
     })
 }
 
+const PROMPT_MODE_SETTING: &str = "system.prompt_mode";
+const PROMPT_CONTEXT_SETTING: &str = "system.prompt_context";
+
+fn chat_prompt_key(id: &str, suffix: &str) -> String {
+    format!("system.prompt.chat.{id}.{suffix}")
+}
+
+#[tauri::command]
+pub fn get_prompt_policy(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    with_db(&state, |c| {
+        let mode =
+            db::get_setting(c, PROMPT_MODE_SETTING).unwrap_or_else(|| "full".to_string());
+        let context = db::get_setting(c, PROMPT_CONTEXT_SETTING)
+            .map(|value| value.trim() != "0")
+            .unwrap_or(true);
+        Ok(serde_json::json!({ "mode": mode, "context": context }))
+    })
+}
+
+#[tauri::command]
+pub fn set_prompt_policy(
+    state: State<'_, AppState>,
+    mode: String,
+    context: bool,
+) -> Result<(), String> {
+    with_db(&state, |c| {
+        db::set_setting(c, PROMPT_MODE_SETTING, mode.trim())?;
+        db::set_setting(
+            c,
+            PROMPT_CONTEXT_SETTING,
+            if context { "1" } else { "0" },
+        )
+    })
+}
+
+#[tauri::command]
+pub fn get_conversation_prompt_policy(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    with_db(&state, |c| {
+        let mode = db::get_setting(c, &chat_prompt_key(&id, "mode"))
+            .filter(|value| !value.trim().is_empty());
+        let context = db::get_setting(c, &chat_prompt_key(&id, "context"))
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim() != "0");
+        Ok(serde_json::json!({ "mode": mode, "context": context }))
+    })
+}
+
+#[tauri::command]
+pub fn set_conversation_prompt_policy(
+    state: State<'_, AppState>,
+    id: String,
+    mode: Option<String>,
+    context: Option<bool>,
+) -> Result<(), String> {
+    with_db(&state, |c| {
+        let mode_key = chat_prompt_key(&id, "mode");
+        match mode {
+            Some(value) if !value.trim().is_empty() => {
+                db::set_setting(c, &mode_key, value.trim())?;
+            }
+            _ => {
+                c.execute("DELETE FROM settings WHERE key = ?1", params![mode_key])?;
+            }
+        }
+        let context_key = chat_prompt_key(&id, "context");
+        match context {
+            Some(value) => {
+                db::set_setting(c, &context_key, if value { "1" } else { "0" })?;
+            }
+            None => {
+                c.execute("DELETE FROM settings WHERE key = ?1", params![context_key])?;
+            }
+        }
+        Ok(())
+    })
+}
+
 #[tauri::command]
 pub fn get_tool_mode(state: State<'_, AppState>) -> Result<tools::ToolExecutionMode, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;

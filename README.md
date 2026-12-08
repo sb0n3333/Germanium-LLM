@@ -241,6 +241,7 @@ prices and categories are applied automatically. You can also add any model manu
 - **Agent timeline**: reasoning, intermediate replies and every tool call now render in execution order as a vertical stack instead of one grouped "used N tools" card. Each step keeps its arguments, output, diff and status.
 - **Scrolling**: the chat only follows the stream while you are pinned to the bottom. Scrolling up to read history is no longer interrupted by new tokens; the jump button returns to the live edge.
 - **Model picker**: the model menu opens in a portal above the whole window, so it no longer merges with the preset cards, and clicks reach only the menu. Arrow keys, Home/End, Tab/Enter and Escape work; it opens upwards when there is no room below.
+- **Prompt policy**: global and per-chat settings can drop the built-in mode text, keep the tool list, or use only your own prompt; a separate switch controls whether memory, knowledge base and the compacted summary are included.
 
 ### Shipped in 0.2.1.6
 
