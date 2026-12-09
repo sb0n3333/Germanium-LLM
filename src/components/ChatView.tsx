@@ -1146,6 +1146,7 @@ const TOOL_SWITCHES = [
   { key: "host", label: "tools.host" },
   { key: "memory", label: "tools.memory" },
   { key: "gui", label: "tools.gui" },
+  { key: "skills", label: "tools.skills" },
   { key: "mcp", label: "tools.mcp" },
   { key: "readUrl", label: "tools.readUrl" },
 ] as const;
@@ -1211,6 +1212,7 @@ function ToolSwitches({ conv }: { conv: Conversation }) {
     host: true,
     memory: false,
     gui: false,
+    skills: true,
   };
 
   const enabled = (key: ToolSwitchKey) =>
@@ -1523,6 +1525,12 @@ function TimelineGroup({
   const [open, setOpen] = useState(false);
   const tools = items.filter((item) => item.kind === "tool").length;
   const thoughts = items.filter((item) => item.kind === "reasoning").length;
+  const parts: string[] = [];
+  if (tools === 1) parts.push(t("steps.toolOne"));
+  else if (tools > 1) parts.push(t("steps.toolsCount", { count: tools }));
+  if (thoughts === 1) parts.push(t("steps.thoughtOne"));
+  else if (thoughts > 1)
+    parts.push(t("steps.thoughtsCount", { count: thoughts }));
   if (live) {
     return <Timeline items={items} live />;
   }
@@ -1530,10 +1538,10 @@ function TimelineGroup({
     <div>
       <button
         onClick={() => setOpen((value) => !value)}
-        className="flex w-fit items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-elev)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text)]"
+        className="flex w-fit items-center gap-1 rounded-lg border border-transparent px-1.5 py-0.5 text-[10.5px] text-[var(--text-faint)] opacity-80 transition-colors hover:border-[var(--border)] hover:bg-[var(--bg-elev)] hover:text-[var(--text-muted)] hover:opacity-100"
       >
-        <span className="text-[10px]">{open ? "▾" : "▸"}</span>
-        {t("steps.collapsed", { tools, thoughts })}
+        <span className="text-[9px]">{open ? "▾" : "▸"}</span>
+        {parts.join(" · ")}
       </button>
       {open && (
         <div className="mt-1.5">

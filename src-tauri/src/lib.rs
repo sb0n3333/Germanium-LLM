@@ -21,6 +21,7 @@ mod permissions;
 mod plan;
 mod sandbox;
 mod search;
+mod skills;
 mod sse;
 mod state;
 mod tasks;
@@ -113,6 +114,10 @@ pub fn run() {
             memory::update_memory,
             memory::delete_memory,
             memory::clear_memories,
+            skills::skills_list,
+            skills::skills_read,
+            skills::skills_open_folder,
+            skills::skills_delete,
             mcp::get_mcp_servers,
             mcp::set_mcp_servers,
             mcp::test_mcp_server,

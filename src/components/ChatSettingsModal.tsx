@@ -11,6 +11,7 @@ const TOOLS = [
   ["host", "tools.host"],
   ["memory", "tools.memory"],
   ["gui", "tools.gui"],
+  ["skills", "tools.skills"],
   ["mcp", "tools.mcp"],
   ["readUrl", "tools.readUrl"],
 ] as const;
@@ -121,6 +122,7 @@ export function ChatSettingsModal() {
     host: true,
     memory: false,
     gui: false,
+    skills: true,
   };
   const providerKind = providers.find((p) => p.id === conv.providerId)?.kind;
   const effectiveTemp =

@@ -24,6 +24,7 @@ use crate::plan;
 use crate::tools;
 use crate::sandbox::{self, SandboxSettings};
 use crate::search;
+use crate::skills;
 use crate::state::{self, AppState};
 use crate::vertex;
 use crate::verify;
@@ -410,14 +411,27 @@ pub async fn send_chat(
         workspace::load_root(&conn, Some(&conversation_id))
     };
 
+    // Skills are local files; their index costs a few lines per request and
+    // the body is only read when the model calls `skill_load`.
+    let skills_enabled = tools_supported && tool_settings.skills;
+    let skills_section = if skills_enabled {
+        app.path()
+            .app_data_dir()
+            .ok()
+            .and_then(|base| {
+                skills::prompt_section(&base, workspace_root.as_deref().map(std::path::Path::new))
+            })
+    } else {
+        None
+    };
+
     let aimp_enabled = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         integrations::load(&conn).aimp_enabled
     } && conv.mode == "agent";
 
     let memory_enabled = tool_settings.memory;
-    let memory_tools = tools_supported && memory_enabled;
-    let memory_prompt = if memory_enabled {
+    let memory_tools = tools_supported && memory_enabled;    let memory_prompt = if memory_enabled {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         memory::prompt_section(&conn)
     } else {
@@ -617,6 +631,9 @@ pub async fn send_chat(
             workspace_root.as_deref(),
         ));
     }
+    if let Some(section) = skills_section.as_deref() {
+        system.push_str(section);
+    }
     if !system.trim().is_empty() {
         messages.push(json!({ "role": "system", "content": system }));
     }
@@ -717,6 +734,7 @@ pub async fn send_chat(
         memory: memory_tools,
         aimp: aimp_enabled,
         gui: gui_enabled,
+        skills: skills_enabled,
         workspace: workspace_root,
         mcp_bindings,
         mcp_tools,
@@ -1164,6 +1182,26 @@ fn tool_definitions(job: &StreamJob) -> Value {
                         }
                     },
                     "required": ["url"]
+                }
+            }
+        }));
+    }
+
+    if job.skills {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "skill_load",
+                "description": "Load the full instructions of a local skill listed in the Skills section of the system prompt. Call it once before following that skill; do not load unrelated skills.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "Skill id exactly as listed in the Skills section"
+                        }
+                    },
+                    "required": ["id"]
                 }
             }
         }));
@@ -1836,6 +1874,7 @@ fn apply_model_tool_filter(settings: &mut tools::ToolSettings, raw: &str) {
     settings.host &= allowed("host");
     settings.memory &= allowed("memory");
     settings.gui &= allowed("gui");
+    settings.skills &= allowed("skills");
 }
 
 /// Attach screenshots to the next round as a user message. OpenAI-compatible
@@ -1903,6 +1942,7 @@ struct StreamJob {
     memory: bool,
     aimp: bool,
     gui: bool,
+    skills: bool,
     workspace: Option<String>,
     mcp_bindings: Vec<McpBinding>,
     mcp_tools: Vec<McpToolInfo>,
@@ -2651,6 +2691,26 @@ impl StreamJob {
                 match fetch_url_text(&self.client, url).await {
                     Ok(text) => text,
                     Err(e) => format!("read_url failed: {e}"),
+                }
+            }
+            "skill_load" => {
+                if !self.skills {
+                    return "skills are disabled for this session".to_string();
+                }
+                let id = args["id"].as_str().unwrap_or("").trim();
+                if id.is_empty() {
+                    return "skill_load: empty id".to_string();
+                }
+                let base = match self.app.path().app_data_dir() {
+                    Ok(base) => base,
+                    Err(e) => return format!("skill_load failed: {e}"),
+                };
+                let project = self.workspace.as_deref().map(std::path::Path::new);
+                match skills::read(&base, project, id) {
+                    Some(text) => format!("Skill `{id}` instructions:\n\n{text}"),
+                    None => format!(
+                        "skill_load: no skill with id `{id}`. Available ids are listed in the Skills section of the system prompt."
+                    ),
                 }
             }
             "host_list_files" => match self.host.as_ref() {

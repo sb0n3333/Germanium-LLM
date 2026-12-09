@@ -45,6 +45,7 @@ pub struct ToolSettings {
     pub host: bool,
     pub memory: bool,
     pub gui: bool,
+    pub skills: bool,
 }
 
 impl Default for ToolSettings {
@@ -57,6 +58,7 @@ impl Default for ToolSettings {
             host: true,
             memory: false,
             gui: false,
+            skills: true,
         }
     }
 }
@@ -71,6 +73,7 @@ pub struct ToolOverride {
     pub host: Option<bool>,
     pub memory: Option<bool>,
     pub gui: Option<bool>,
+    pub skills: Option<bool>,
 }
 
 pub fn load(conn: &Connection) -> ToolSettings {
@@ -113,6 +116,9 @@ pub fn effective(conn: &Connection, conversation_state: Option<&str>) -> ToolSet
     }
     if let Some(value) = overrides.gui {
         settings.gui = value;
+    }
+    if let Some(value) = overrides.skills {
+        settings.skills = value;
     }
     settings
 }

@@ -41,6 +41,7 @@ export type SettingsTab =
   | "models"
   | "assistants"
   | "prompts"
+  | "skills"
   | "knowledge"
   | "integrations"
   | "tools";

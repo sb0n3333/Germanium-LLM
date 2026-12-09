@@ -26,6 +26,7 @@ const TOOL_KEYS = [
   "host",
   "memory",
   "gui",
+  "skills",
 ] as const;
 
 type ToolKey = (typeof TOOL_KEYS)[number];

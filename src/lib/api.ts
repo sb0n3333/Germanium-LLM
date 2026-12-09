@@ -265,6 +265,14 @@ export type Memory = {
   updatedAt: number;
 };
 
+export type SkillInfo = {
+  id: string;
+  name: string;
+  description: string;
+  source: "global" | "project" | string;
+  path: string;
+};
+
 export type McpServerConfig = {
   id: string;
   name: string;
@@ -288,6 +296,7 @@ export type ToolSettings = {
   host: boolean;
   memory: boolean;
   gui: boolean;
+  skills: boolean;
 };
 
 export type ToolOverride = {
@@ -298,6 +307,7 @@ export type ToolOverride = {
   host?: boolean;
   memory?: boolean;
   gui?: boolean;
+  skills?: boolean;
 };
 
 export type ModelTarget = {
@@ -504,6 +514,31 @@ export const api = {
     }),
   deleteMemory: (id: string) => invoke<boolean>("delete_memory", { id }),
   clearMemories: () => invoke<void>("clear_memories"),
+
+  listSkills: (conversationId?: string | null) =>
+    invoke<SkillInfo[]>("skills_list", {
+      conversationId: conversationId ?? null,
+    }),
+  readSkill: (id: string, conversationId?: string | null) =>
+    invoke<string>("skills_read", {
+      id,
+      conversationId: conversationId ?? null,
+    }),
+  openSkillsFolder: (source: string, conversationId?: string | null) =>
+    invoke<string>("skills_open_folder", {
+      source,
+      conversationId: conversationId ?? null,
+    }),
+  deleteSkill: (
+    id: string,
+    source: string,
+    conversationId?: string | null,
+  ) =>
+    invoke<void>("skills_delete", {
+      id,
+      source,
+      conversationId: conversationId ?? null,
+    }),
 
   getMcpServers: () => invoke<McpServerConfig[]>("get_mcp_servers"),
   setMcpServers: (servers: McpServerConfig[]) =>

@@ -25,6 +25,7 @@ import {
   type Memory,
   type Model,
   type Provider,
+  type SkillInfo,
 } from "../lib/api";
 import { APP_NAME, APP_VERSION, DEVELOPER } from "../lib/appInfo";
 import { LOCALES, useI18n, type LocaleSetting } from "../lib/i18n";
@@ -77,6 +78,7 @@ export function SettingsModal() {
     { id: "models", label: t("models.title") },
     { id: "assistants", label: t("assistants.title") },
     { id: "prompts", label: t("prompts.title") },
+    { id: "skills", label: t("skills.title") },
     { id: "knowledge", label: t("knowledge.title") },
     { id: "integrations", label: t("settings.integrations") },
     { id: "tools", label: t("settings.tools") },
@@ -108,6 +110,7 @@ export function SettingsModal() {
           {tab === "models" && <ModelsTab />}
           {tab === "assistants" && <AssistantsTab />}
           {tab === "prompts" && <PromptsTab />}
+          {tab === "skills" && <SkillsTab />}
           {tab === "knowledge" && <KnowledgeTab />}
           {tab === "integrations" && <IntegrationsTab />}
           {tab === "tools" && <ToolsTab />}
@@ -577,6 +580,7 @@ type PresetTools = {
   host: boolean;
   memory: boolean;
   gui: boolean;
+  skills: boolean;
 };
 
 const PRESET_TOOL_KEYS: (keyof PresetTools)[] = [
@@ -587,6 +591,7 @@ const PRESET_TOOL_KEYS: (keyof PresetTools)[] = [
   "host",
   "memory",
   "gui",
+  "skills",
 ];
 
 function parsePresetTools(raw: string | null): PresetTools {
@@ -598,6 +603,7 @@ function parsePresetTools(raw: string | null): PresetTools {
     host: true,
     memory: false,
     gui: false,
+    skills: true,
   };
   if (!raw) return defaults;
   try {
@@ -610,6 +616,7 @@ function parsePresetTools(raw: string | null): PresetTools {
       host: value.host ?? defaults.host,
       memory: value.memory ?? defaults.memory,
       gui: value.gui ?? defaults.gui,
+      skills: value.skills ?? defaults.skills,
     };
   } catch {
     return defaults;
@@ -951,6 +958,143 @@ function AssistantEditor({
         </Button>
         <Button onClick={onClose}>{t("common.cancel")}</Button>
       </div>
+    </div>
+  );
+}
+
+function SkillsTab() {
+  const { t } = useI18n();
+  const activeId = useStore((s) => s.activeId);
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [content, setContent] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const reload = async () => {
+    try {
+      setSkills(await api.listSkills(activeId));
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  useEffect(() => {
+    void reload();
+    setOpenId(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId]);
+
+  const openFolder = async (source: string) => {
+    setBusy(true);
+    try {
+      await api.openSkillsFolder(source, activeId);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const preview = async (skill: SkillInfo) => {
+    if (openId === skill.id) {
+      setOpenId(null);
+      return;
+    }
+    try {
+      setContent(await api.readSkill(skill.id, activeId));
+      setOpenId(skill.id);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const remove = async (skill: SkillInfo) => {
+    setBusy(true);
+    try {
+      await api.deleteSkill(skill.id, skill.source, activeId);
+      if (openId === skill.id) setOpenId(null);
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="max-w-2xl space-y-4">
+      <div>
+        <h3 className="text-[13.5px] font-medium">{t("skills.title")}</h3>
+        <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-muted)]">
+          {t("skills.hint")}
+        </p>
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        <Button onClick={() => void openFolder("global")} disabled={busy}>
+          {t("skills.openGlobal")}
+        </Button>
+        <Button onClick={() => void openFolder("project")} disabled={busy}>
+          {t("skills.openProject")}
+        </Button>
+        <Button onClick={() => void reload()} disabled={busy}>
+          <RefreshCw size={14} /> {t("skills.refresh")}
+        </Button>
+      </div>
+
+      {error && <p className="text-[12px] text-[var(--danger)]">{error}</p>}
+
+      {skills.length === 0 ? (
+        <p className="rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-[12px] text-[var(--text-faint)]">
+          {t("skills.empty")}
+        </p>
+      ) : (
+        <div className="space-y-1.5">
+          {skills.map((skill) => (
+            <div
+              key={`${skill.source}:${skill.id}`}
+              className="rounded-lg border border-[var(--border)] px-3 py-2"
+            >
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => void preview(skill)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <span className="text-[13px] text-[var(--text)]">
+                    {skill.name}
+                  </span>
+                  <span className="ml-2 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10px] text-[var(--text-faint)]">
+                    {skill.source === "project"
+                      ? t("skills.project")
+                      : t("skills.global")}
+                  </span>
+                  <p className="mt-0.5 truncate text-[11.5px] text-[var(--text-muted)]">
+                    {skill.description || skill.id}
+                  </p>
+                </button>
+                <IconButton
+                  onClick={() => void remove(skill)}
+                  title={t("common.delete")}
+                  disabled={busy}
+                >
+                  <Trash2 size={14} />
+                </IconButton>
+              </div>
+              <p className="mt-1 truncate text-[10.5px] text-[var(--text-faint)]">
+                {skill.path}
+              </p>
+              {openId === skill.id && (
+                <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2 font-mono text-[11px] text-[var(--text-muted)]">
+                  {content}
+                </pre>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -1398,6 +1542,7 @@ function ToolsTab() {
     host: true,
     memory: false,
     gui: false,
+    skills: true,
   };
 
   const toggleGlobalTool = (key: keyof typeof global, value: boolean) => {
@@ -1681,6 +1826,7 @@ function ToolsTab() {
             ["host", "tools.host"],
             ["memory", "tools.memory"],
             ["gui", "tools.gui"],
+            ["skills", "tools.skills"],
             ["mcp", "tools.mcp"],
             ["readUrl", "tools.readUrl"],
           ] as const
