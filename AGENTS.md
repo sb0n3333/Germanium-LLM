@@ -29,6 +29,7 @@ src/
   components/
     ChatView.tsx          chat, composer, queue, context panel, tool approvals
     ChatSettingsModal.tsx per-chat settings modal (mode, preset, temperature, tools, KB, folder, tags)
+    ModelEditModal.tsx     per-model settings dialog (modalities, abilities, limits, prices, tools)
     RightPanel.tsx        tabbed dock and its panel components
     Sidebar.tsx           conversation list, folders, drag & drop, view switch
     SettingsModal.tsx     general/providers/models/tools tabs
@@ -120,6 +121,9 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 
 - `kind`: functional bucket (`chat`, `image`, `other`).
 - `category`: user-facing type (`chat`, `image`, `video`, `tts`, `stt`, `embedding`, `decision`, `other`).
+- `input_modalities` / `output_modalities`: CSV lists (`text`, `image`, `audio`, `video`). They are the source of truth for attachments and for the OpenAI `modalities` field; `vision` is derived from `input_modalities` containing `image`. `video` is stored but not sent yet.
+- `display_name`: UI-only label. `tools_json`: per-model built-in tool switches that AND with the global and per-chat ones, so a tool disabled on the model cannot be enabled anywhere else.
+- `user_edited`: set when the model dialog or the type selector saves; catalog sync skips these rows and otherwise only fills untouched models.
 - `classify_model` / `classify_category` live in `db.rs`.
 - Catalog sync fills modalities, limits, prices, categories for ProxyAPI.
 - Never let `reclassify_models` overwrite catalog-derived categories (it skips rows with a category).
@@ -176,7 +180,7 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 - Plans (`plan.rs`): per-chat JSON in `settings["plan.<conversationId>"]`; commands `plan_get`/`plan_set` and the `plan_update` agent tool. The Plan dock tab is a checkbox list, not a permission mode.
 - Default provider: `settings["chat.defaultProvider"]`, set in Settings в†’ Models, used only when creating new conversations. Existing conversations keep `conversations.provider_id`.
 - Chat settings: `chatSettingsId` in the store opens `ChatSettingsModal` from the sidebar **в‹®**; it edits mode, preset, reasoning, temperature, tool overrides, knowledge base, folder and tags. Temperature and tools remain duplicated in the context panel/composer by design.
-- GUI control (`gui.rs`): `EnumWindows` + `GetWindowTextW`/`GetWindowRect` for window discovery; `SetForegroundWindow`, `ShowWindow` and `SetWindowPos` for focus/state/move; `SendInput` for mouse and Unicode keyboard events; GDI `BitBlt`/`GetDIBits` into an RGBA buffer saved as PNG under `%APPDATA%\com.sb0n3.germanium\media\gui`. Coordinates are physical screen pixels on the virtual desktop. The `gui` switch defaults to false. Mutating GUI tools are in the dangerous list in `approve_tool`, so confirmation modes apply.
+- GUI control (`gui.rs`): `EnumWindows` + `GetWindowTextW`/`GetWindowRect` for window discovery; `SetForegroundWindow`, `ShowWindow` and `SetWindowPos` for focus/state/move; `SendInput` for mouse and Unicode keyboard events; GDI `BitBlt`/`GetDIBits` into an RGBA buffer saved as PNG under `%APPDATA%\com.sb0n3.germanium\media\gui`. Coordinates are physical screen pixels on the virtual desktop. The `gui` switch defaults to false. Mutating GUI tools are in the dangerous list in `approve_tool`, so confirmation modes apply. `gui_screenshot` attaches the PNG to the next request of the chat model when its input modalities include `image`; otherwise it asks the Vision role for a text description and reports the real HTTP error when that request fails.
 - Workspace (`workspace.rs`): project root is `settings["workspace.<conversationId>"]` with fallback to `settings["workspace.root"]`. Paths are canonicalized and must stay inside the root; symlinks and common build folders are skipped. The Files dock tab calls `workspace_get`, `workspace_set_root`, `workspace_list`, `workspace_search` and `workspace_read`. `workspace_search` scans names and optionally content (1 MB per file). When a root exists, `chat.rs` advertises `workspace_list_files`, `workspace_search`, `workspace_read_file` and `host_apply_patch`.
 - Patches (`patch.rs`): `host_apply_patch` parses standard `---`/`+++`/`@@` unified diffs, matches hunks exactly then by surrounding window and finally whitespace-tolerantly, keeps original context lines so fuzzy matches do not rewrite whitespace, and applies every file in memory before writing. Any failed hunk aborts the whole call with no writes. `dry_run` returns the diff preview. Writes are rolled back if a later file write fails. Tests cover exact, shifted/fuzzy and missing hunks.
 - Checkpoints (`checkpoints.rs` + `checkpoints_*` commands): before writing a patch, `patch.rs` snapshots the original files in `%APPDATA%\com.sb0n3.germanium\checkpoints\<conversation>\<id>` with a manifest. Storage is pruned to 50 checkpoints / 200 MB. The Checkpoints dock tab lists snapshots and restores the whole checkpoint or one file. `checkpoints_create_manual` is available for future manual snapshots.
@@ -194,7 +198,7 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.1.7)
+## Current state (0.2.1.8)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
@@ -210,6 +214,7 @@ Release history:
 - **0.2.1.5** was a reliability pass: agent turns always end with text (final tools-disabled request), tool-call arguments are normalised before replay, streaming has separate idle timeouts, tool output is capped by the model context window, and import/restore/backup/checkpoint/junction/symlink data-safety holes were closed.
 - **0.2.1.6** lets the inline editor add and remove attachments, counts only text characters in the 500,000-character attachment hint, adds the tools-disabled final answer to the Anthropic and Gemini adapters, and validates the dialog text-file helpers.
 - **0.2.1.7** renders an agent run as an execution-order timeline (`reasoning`, intermediate `text` and `tool` entries in `steps_json`) instead of grouped cards, stops auto-scrolling when the user reads history, and moves the model picker into a portal with keyboard navigation so it cannot be covered by the preset grid.
+- **0.2.1.8** adds the per-model settings dialog (display name, type, input/output modalities, abilities, limits, prices, built-in tool filter), makes the modalities the source of truth instead of the bare `vision` flag, drives the `modalities` request field from the model, and makes catalog refresh non-destructive for manually edited models.
 
 Tool execution modes in `tools.rs`:
 - `classic` вЂ” one streaming request, in-memory tool loop, 45 s idle / 300 s per tool.

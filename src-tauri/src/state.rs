@@ -12,10 +12,10 @@ pub const KEYRING_SERVICE: &str = "com.sb0n3.germanium";
 
 /// Application version reported to providers and MCP servers.
 /// Keep in sync with Cargo.toml / tauri.conf.json on every release bump.
-pub const APP_VERSION: &str = "0.2.1.7";
+pub const APP_VERSION: &str = "0.2.1.8";
 
 /// One in-flight tool approval. The metadata lets `confirm_tool` grant a
-/// durable session/project permission when the user picks “always”.
+/// durable session/project permission when the user picks вЂњalwaysвЂќ.
 pub struct PendingApproval {
     pub tx: tokio::sync::oneshot::Sender<bool>,
     /// Request that asked for approval; used so cancelling one chat does not

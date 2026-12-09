@@ -46,6 +46,10 @@ export type Model = {
   priceCacheRead: number | null;
   category: string | null;
   createdAt: number;
+  displayName: string | null;
+  inputModalities: string;
+  outputModalities: string;
+  toolsJson: string | null;
 };
 
 export type Attachment = {
@@ -438,6 +442,8 @@ export const api = {
   deleteModel: (id: string) => invoke<void>("delete_model", { id }),
   setModelEnabled: (id: string, enabled: boolean) =>
     invoke<void>("set_model_enabled", { id, enabled }),
+  updateModel: (id: string, patch: Record<string, unknown>) =>
+    invoke<void>("update_model", { id, patch }),
   updateModelCapabilities: (
     id: string,
     vision: boolean,

@@ -1,7 +1,7 @@
 [package]
 name = "germanium"
-version = "0.2.1-7"
-description = "Germanium — a minimalist local AI chat client"
+version = "0.2.1-8"
+description = "Germanium вЂ” a minimalist local AI chat client"
 authors = ["sb0n3"]
 edition = "2024"
 

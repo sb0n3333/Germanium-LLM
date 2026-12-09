@@ -331,6 +331,7 @@ type Store = {
     tools: boolean,
     reasoning: boolean,
   ) => Promise<void>;
+  updateModel: (id: string, patch: Record<string, unknown>) => Promise<void>;
   updateModelKind: (id: string, kind: string) => Promise<void>;
 
   loadSearchConfig: () => Promise<void>;
@@ -862,6 +863,11 @@ export const useStore = create<Store>((set, get) => ({
     } catch (e) {
       set({ error: String(e) });
     }
+  },
+
+  updateModel: async (id, patch) => {
+    await api.updateModel(id, patch);
+    await get().loadModels();
   },
 
   loadSearchConfig: async () => {

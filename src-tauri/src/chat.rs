@@ -192,6 +192,19 @@ pub async fn send_chat(
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         db::model_capabilities(&conn, &provider_id, &model).unwrap_or((true, true, true))
     };
+    let (output_modalities, model_tool_filter) = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        match db::model_profile(&conn, &provider_id, &model) {
+            Some((_input, output, tools_json)) => (
+                output.split(',')
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect::<Vec<_>>(),
+                tools_json,
+            ),
+            None => (vec!["text".to_string()], None),
+        }
+    };
     let max_output = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         db::model_limits(&conn, &provider_id, &model).and_then(|(_, output)| output)
@@ -214,7 +227,11 @@ pub async fn send_chat(
 
     let tool_settings = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        tools::effective(&conn, conv.tool_state.as_deref())
+        let mut settings = tools::effective(&conn, conv.tool_state.as_deref());
+        if let Some(raw) = model_tool_filter.as_deref() {
+            apply_model_tool_filter(&mut settings, raw);
+        }
+        settings
     };
     let tool_mode = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
@@ -547,6 +564,7 @@ pub async fn send_chat(
         patch_applied: AtomicBool::new(false),
         steps: Mutex::new(Vec::new()),
         tool_diffs: Mutex::new(HashMap::new()),
+        pending_images: Mutex::new(Vec::new()),
         request_id,
         conversation_id,
         user_message_id: user_message.id,
@@ -558,6 +576,8 @@ pub async fn send_chat(
         model,
         max_output,
         context_tokens,
+        output_modalities,
+        vision,
         reasoning_effort,
         temperature: conv.temperature,
         confirm_mode,
@@ -1205,11 +1225,11 @@ fn tool_definitions(job: &StreamJob) -> Value {
             "type": "function",
             "function": {
                 "name": "gui_screenshot",
-                "description": "Capture the whole virtual desktop to a PNG file and return its path, origin and size. When a Vision model role is configured, also returns a textual description of the screen so you can act on it. Use the geometry to translate what you see into mouse coordinates.",
+                "description": "Capture the whole virtual desktop to a PNG file and return its path, origin and size. When the chat model accepts images, the screenshot is attached to the next request so you can read it directly; otherwise a Vision model role describes it. Use the geometry to translate what you see into mouse coordinates.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "analyze": { "type": "boolean", "description": "Describe the screenshot with the Vision model (default true)" }
+                        "analyze": { "type": "boolean", "description": "Attach or describe the screenshot (default true)" }
                     }
                 }
             }
@@ -1636,6 +1656,43 @@ fn prune_screenshots(dir: &std::path::Path, keep: usize) {
     }
 }
 
+/// Per-model built-in tool switches act as an extra filter on top of the global
+/// and per-chat settings: a tool disabled on the model cannot be enabled from
+/// anywhere else.
+fn apply_model_tool_filter(settings: &mut tools::ToolSettings, raw: &str) {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let Some(map) = value.as_object() else {
+        return;
+    };
+    let allowed = |key: &str| map.get(key).and_then(Value::as_bool).unwrap_or(true);
+    settings.web_search &= allowed("webSearch");
+    settings.sandbox &= allowed("sandbox");
+    settings.mcp &= allowed("mcp");
+    settings.read_url &= allowed("readUrl");
+    settings.host &= allowed("host");
+    settings.memory &= allowed("memory");
+    settings.gui &= allowed("gui");
+}
+
+/// Attach screenshots to the next round as a user message. OpenAI-compatible
+/// endpoints reject images inside a tool message, so they follow as a separate
+/// user turn right after the tool results.
+fn push_screenshot_message(messages: &mut Vec<Value>, images: Vec<String>) {
+    if images.is_empty() {
+        return;
+    }
+    let mut parts = vec![json!({
+        "type": "text",
+        "text": "Screenshots captured by gui_screenshot for the tool calls above:"
+    })];
+    for url in images {
+        parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+    }
+    messages.push(json!({ "role": "user", "content": parts }));
+}
+
 struct StreamJob {
     app: AppHandle,
     client: reqwest::Client,
@@ -1654,6 +1711,9 @@ struct StreamJob {
     patch_applied: AtomicBool,
     steps: Mutex<Vec<MessageStep>>,
     tool_diffs: Mutex<HashMap<String, DiffStat>>,
+    /// Screenshots captured by `gui_screenshot`, attached to the next request
+    /// of the chat model itself when it supports image input.
+    pending_images: Mutex<Vec<String>>,
     request_id: String,
     conversation_id: String,
     user_message_id: String,
@@ -1665,6 +1725,9 @@ struct StreamJob {
     model: String,
     max_output: Option<i64>,
     context_tokens: Option<i64>,
+    output_modalities: Vec<String>,
+    /// The chat model accepts image input, so tool screenshots go to it inline.
+    vision: bool,
     reasoning_effort: Option<String>,
     temperature: Option<f64>,
     confirm_mode: String,
@@ -1685,6 +1748,14 @@ struct StreamJob {
 }
 
 impl StreamJob {
+    /// Drain the screenshots captured since the last request.
+    fn take_pending_images(&self) -> Vec<String> {
+        match self.pending_images.lock() {
+            Ok(mut list) => std::mem::take(&mut *list),
+            Err(_) => Vec::new(),
+        }
+    }
+
     fn mark_first_token(&self) {
         let _ = self.first_token_at.set(Instant::now());
     }
@@ -1946,18 +2017,27 @@ impl StreamJob {
 
     /// Send a screenshot to the configured Vision model role and return a short
     /// textual description. Returns `None` when no vision model is available.
-    async fn analyze_screenshot(&self, path: &str) -> Option<String> {
+    async fn analyze_screenshot(&self, path: &str) -> Result<String, String> {
         let (provider, model) = {
-            let conn = self.db.lock().ok()?;
+            let conn = self.db.lock().map_err(|e| e.to_string())?;
             let roles: Value = db::get_setting(&conn, "models.roles")
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or(Value::Null);
-            let provider_id = roles["vision"]["providerId"].as_str()?.to_string();
-            let model = roles["vision"]["model"].as_str()?.to_string();
-            let provider = db::get_provider(&conn, &provider_id).ok()??;
+            let provider_id = roles["vision"]["providerId"]
+                .as_str()
+                .ok_or("no Vision model role is configured")?
+                .to_string();
+            let model = roles["vision"]["model"]
+                .as_str()
+                .ok_or("the Vision model role has no model")?
+                .to_string();
+            let provider = db::get_provider(&conn, &provider_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("the Vision provider no longer exists")?;
             (provider, model)
         };
-        let bytes = std::fs::read(path).ok()?;
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("screenshot could not be read: {e}"))?;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         let prompt = "Describe this desktop screenshot precisely. Name the visible windows, their titles, \
                       the most important controls and any visible error dialogs. Mention approximate screen \
@@ -1983,11 +2063,11 @@ impl StreamJob {
                     }))
                     .send()
                     .await
-                    .ok()?
+                    .map_err(|e| format!("vision request failed: {e}"))?
             }
             "gemini" | "vertex" => {
                 if provider.kind == "vertex" {
-                    return None;
+                    return Err("Vision analysis is not available for Vertex AI".to_string());
                 }
                 let name = gemini_model_name(&model);
                 self.client
@@ -2004,7 +2084,7 @@ impl StreamJob {
                     }))
                     .send()
                     .await
-                    .ok()?
+                    .map_err(|e| format!("vision request failed: {e}"))?
             }
             _ => {
                 self.client
@@ -2013,7 +2093,7 @@ impl StreamJob {
                     .json(&json!({
                         "model": model,
                         "stream": false,
-                        "max_tokens": 800,
+                        "max_tokens": 2048,
                         "messages": [{
                             "role": "user",
                             "content": [
@@ -2024,10 +2104,20 @@ impl StreamJob {
                     }))
                     .send()
                     .await
-                    .ok()?
+                    .map_err(|e| format!("vision request failed: {e}"))?
             }
         };
-        let value: Value = response.json().await.ok()?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("vision response could not be read: {e}"))?;
+        let value: Value = serde_json::from_str(&body).map_err(|_| {
+            format!(
+                "vision request failed: HTTP {status} {}",
+                body.chars().take(300).collect::<String>()
+            )
+        })?;
         let text = value["choices"][0]["message"]["content"]
             .as_str()
             .map(str::to_string)
@@ -2046,9 +2136,9 @@ impl StreamJob {
             .unwrap_or_default();
         let text = text.trim();
         if text.is_empty() {
-            None
+            Err(format!("vision model returned no description (HTTP {status})"))
         } else {
-            Some(text.chars().take(6000).collect())
+            Ok(text.chars().take(6000).collect())
         }
     }
 
@@ -2129,6 +2219,8 @@ impl StreamJob {
         });
         if self.model.to_lowercase().contains("omni") {
             body["modalities"] = json!(["text"]);
+        } else if self.output_modalities.iter().any(|item| item != "text") {
+            body["modalities"] = json!(self.output_modalities);
         }
         let mut request = self
             .client
@@ -2546,14 +2638,38 @@ impl StreamJob {
                         );
                         let analyze = args["analyze"].as_bool().unwrap_or(true);
                         if analyze {
-                            match self.analyze_screenshot(&info.path).await {
-                                Some(description) => {
-                                    text.push_str("\n\nScreenshot analysis:\n");
-                                    text.push_str(&description);
+                            if self.vision {
+                                // The chat model can read images itself, so send
+                                // the pixels instead of a description produced
+                                // by a separate model request.
+                                match std::fs::read(&info.path) {
+                                    Ok(bytes) => {
+                                        let data = base64::engine::general_purpose::STANDARD
+                                            .encode(bytes);
+                                        if let Ok(mut list) = self.pending_images.lock() {
+                                            list.push(format!("data:image/png;base64,{data}"));
+                                        }
+                                        text.push_str(
+                                            "\n\nThe screenshot is attached below as an image. Use it directly.",
+                                        );
+                                    }
+                                    Err(error) => {
+                                        text.push_str(&format!(
+                                            "\n\nThe screenshot could not be attached: {error}"
+                                        ));
+                                    }
                                 }
-                                None => text.push_str(
-                                    "\n\nVision analysis is unavailable: configure a Vision model role in Settings → Models to let the agent read screenshots.",
-                                ),
+                            } else {
+                                match self.analyze_screenshot(&info.path).await {
+                                    Ok(description) => {
+                                        text.push_str("\n\nScreenshot analysis:\n");
+                                        text.push_str(&description);
+                                    }
+                                    Err(error) => {
+                                        text.push_str("\n\nVision analysis failed: ");
+                                        text.push_str(&error);
+                                    }
+                                }
                             }
                         }
                         text
@@ -3730,6 +3846,16 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
                 "content": output
             }));
         }
+        // Anthropic allows image blocks in the same user message as the tool
+        // results, so no extra turn is needed.
+        for url in job.take_pending_images() {
+            if let Some((mime, data)) = split_data_uri(&url) {
+                result_blocks.push(json!({
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": mime, "data": data }
+                }));
+            }
+        }
         conversation.push(json!({ "role": "user", "content": result_blocks }));
 
         // Keep the last non-empty answer: a turn can spend its final round on
@@ -4014,6 +4140,13 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
                 }
             }));
         }
+        for url in job.take_pending_images() {
+            if let Some((mime, data)) = split_data_uri(&url) {
+                response_parts.push(json!({
+                    "inlineData": { "mimeType": mime, "data": data }
+                }));
+            }
+        }
         conversation.push(json!({ "role": "user", "parts": response_parts }));
 
         // Keep the last non-empty answer: a turn can spend its final round on
@@ -4240,6 +4373,8 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
         apply_openai_reasoning(&mut body, job.reasoning_effort.as_deref(), &job.base_url);
         if job.model.to_lowercase().contains("omni") {
             body["modalities"] = json!(["text"]);
+        } else if job.output_modalities.iter().any(|item| item != "text") {
+            body["modalities"] = json!(job.output_modalities);
         }
         if tools_enabled {
             body["tools"] = definitions.clone();
@@ -4457,6 +4592,9 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
                 let _ = db::set_setting(&conn, &resume_key, &raw);
             }
         }
+        // Screenshots are transient: they are attached after the checkpoint so
+        // the transcript does not grow by megabytes of base64.
+        push_screenshot_message(&mut messages, job.take_pending_images());
         // Keep the last non-empty answer: a turn can spend its final round on
         // tool calls and still have produced text in an earlier round.
         if !content.trim().is_empty() {
@@ -4521,6 +4659,8 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
         apply_openai_reasoning(&mut body, job.reasoning_effort.as_deref(), &job.base_url);
         if job.model.to_lowercase().contains("omni") {
             body["modalities"] = json!(["text"]);
+        } else if job.output_modalities.iter().any(|item| item != "text") {
+            body["modalities"] = json!(job.output_modalities);
         }
         if let Some(temperature) = job.temperature {
             body["temperature"] = json!(temperature);
@@ -4768,6 +4908,8 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
                 "content": output,
             }));
         }
+
+        push_screenshot_message(&mut messages, job.take_pending_images());
 
         // Keep the last non-empty answer: a turn can spend its final round on
         // tool calls and still have produced text in an earlier round.

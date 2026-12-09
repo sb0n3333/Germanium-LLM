@@ -2,7 +2,7 @@
 
 Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.1.7 - beta
+- **Version:** 0.2.1.8 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
@@ -235,6 +235,14 @@ prices and categories are applied automatically. You can also add any model manu
 - **Aero glass**: Windows 7-style blurred, translucent chrome with configurable blur radius and tint in Settings → General.
 - **Minimize to tray**: closing hides the window to the tray; Show/Hide/Quit menu and left-click toggle; background tasks continue.
 - **Drag & drop chats into folders**, and drop onto the unfiled area to unfile.
+
+### Shipped in 0.2.1.8
+
+- **Per-model settings**: every model has its own dialog with a display name, model type, input and output modalities, tool-calling and reasoning switches, context limits, prices, and per-model built-in tool switches that act as a hard filter over the global and per-chat ones.
+- **Honest modalities**: the input modalities drive attachments (image, audio), the output modalities drive the modalities field instead of the old *omni* name check. Video is stored as metadata for now.
+- **Catalog refresh is non-destructive**: it only adds new models and fills fields that are still empty, and never overwrites a model saved from the dialog.
+- **Vision flag fixed**: the modalities column is now the source of truth, so the role picker no longer treats every chat model as image-capable.
+- **Screenshots go to the chat model**: when the model accepts images, gui_screenshot attaches the PNG to the next request instead of asking a separate Vision role for a text description. Without image input the Vision role is used, and its failures now report the real HTTP error instead of a generic hint.
 
 ### Shipped in 0.2.1.7
 

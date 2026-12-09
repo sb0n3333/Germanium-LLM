@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   Check,
-  ChevronDown,
   Copy,
   Database,
   Gamepad2,
@@ -11,6 +10,7 @@ import {
   Music4,
   Plus,
   RefreshCw,
+  Settings2,
   Trash2,
   Upload,
   Zap,
@@ -51,6 +51,7 @@ import {
   type ThemeColors,
 } from "../store";
 import { VendorLogo } from "./VendorLogo";
+import { ModelEditModal } from "./ModelEditModal";
 import {
   Button,
   cx,
@@ -3299,31 +3300,8 @@ function ModelRow({ model }: { model: Model }) {
   const { t } = useI18n();
   const setModelEnabled = useStore((s) => s.setModelEnabled);
   const removeModel = useStore((s) => s.removeModel);
-  const updateCaps = useStore((s) => s.updateModelCapabilities);
   const updateModelKind = useStore((s) => s.updateModelKind);
-  const updateContext = useStore((s) => s.updateModelContext);
-  const [open, setOpen] = useState(false);
-  const [ctxInput, setCtxInput] = useState(
-    model.contextTokens?.toString() ?? "",
-  );
-  const [outInput, setOutInput] = useState(
-    model.maxOutputTokens?.toString() ?? "",
-  );
-
-  useEffect(() => {
-    setCtxInput(model.contextTokens?.toString() ?? "");
-    setOutInput(model.maxOutputTokens?.toString() ?? "");
-  }, [model.contextTokens, model.maxOutputTokens]);
-
-  const saveLimits = () => {
-    const ctx = ctxInput.trim() ? Number(ctxInput) : null;
-    const out = outInput.trim() ? Number(outInput) : null;
-    void updateContext(
-      model.id,
-      ctx && Number.isFinite(ctx) ? ctx : null,
-      out && Number.isFinite(out) ? out : null,
-    );
-  };
+  const [editOpen, setEditOpen] = useState(false);
 
   const isChat = matchesModelType(model, "chat");
 
@@ -3339,17 +3317,23 @@ function ModelRow({ model }: { model: Model }) {
         />
         <button
           className="min-w-0 flex-1 text-left"
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => setEditOpen(true)}
           disabled={!isChat}
           title={model.modelId}
         >
           <span className="block truncate text-[12.5px] text-[var(--text)]">
-            {modelDisplayName(model.modelId)}
+            {model.displayName?.trim() || modelDisplayName(model.modelId)}
           </span>
-          {modelDisplayName(model.modelId) !== model.modelId && (
+          {model.displayName?.trim() ? (
             <span className="block truncate font-mono text-[10px] text-[var(--text-faint)]">
               {model.modelId}
             </span>
+          ) : (
+            modelDisplayName(model.modelId) !== model.modelId && (
+              <span className="block truncate font-mono text-[10px] text-[var(--text-faint)]">
+                {model.modelId}
+              </span>
+            )
           )}
         </button>
         <Select
@@ -3373,14 +3357,11 @@ function ModelRow({ model }: { model: Model }) {
         </Select>
         {isChat && (
           <IconButton
-            onClick={() => setOpen((v) => !v)}
-            title={t("models.capabilities")}
+            onClick={() => setEditOpen(true)}
+            title={t("modelEdit.title")}
             className="h-6 w-6"
           >
-            <ChevronDown
-              size={14}
-              className={open ? "rotate-180 transition-transform" : "transition-transform"}
-            />
+            <Settings2 size={14} />
           </IconButton>
         )}
         <IconButton
@@ -3392,95 +3373,10 @@ function ModelRow({ model }: { model: Model }) {
         </IconButton>
       </div>
 
-      {open && isChat && (
-        <div className="flex flex-wrap gap-x-5 gap-y-2 border-t border-[var(--border)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={model.vision}
-              onChange={(e) =>
-                void updateCaps(
-                  model.id,
-                  e.target.checked,
-                  model.tools,
-                  model.reasoning,
-                )
-              }
-              className="h-3.5 w-3.5 accent-[var(--accent)]"
-            />
-            {t("models.vision")}
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={model.tools}
-              onChange={(e) =>
-                void updateCaps(
-                  model.id,
-                  model.vision,
-                  e.target.checked,
-                  model.reasoning,
-                )
-              }
-              className="h-3.5 w-3.5 accent-[var(--accent)]"
-            />
-            {t("models.tools")}
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={model.reasoning}
-              onChange={(e) =>
-                void updateCaps(
-                  model.id,
-                  model.vision,
-                  model.tools,
-                  e.target.checked,
-                )
-              }
-              className="h-3.5 w-3.5 accent-[var(--accent)]"
-            />
-            {t("models.reasoning")}
-          </label>
-
-          <div className="flex w-full flex-wrap items-center gap-3 border-t border-[var(--border)] pt-2">
-            <label className="flex items-center gap-1.5">
-              <span className="text-[var(--text-faint)]">
-                {t("models.contextTokens")}
-              </span>
-              <input
-                type="number"
-                min={0}
-                value={ctxInput}
-                onChange={(e) => setCtxInput(e.target.value)}
-                onBlur={saveLimits}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") saveLimits();
-                }}
-                placeholder="1048576"
-                className="w-[110px] rounded-md border border-[var(--border)] bg-[var(--bg-elev-2)] px-2 py-1 font-mono text-[11px] text-[var(--text)] outline-none focus:border-[var(--border-strong)]"
-              />
-            </label>
-            <label className="flex items-center gap-1.5">
-              <span className="text-[var(--text-faint)]">
-                {t("models.maxOutput")}
-              </span>
-              <input
-                type="number"
-                min={0}
-                value={outInput}
-                onChange={(e) => setOutInput(e.target.value)}
-                onBlur={saveLimits}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") saveLimits();
-                }}
-                placeholder="8192"
-                className="w-[100px] rounded-md border border-[var(--border)] bg-[var(--bg-elev-2)] px-2 py-1 font-mono text-[11px] text-[var(--text)] outline-none focus:border-[var(--border-strong)]"
-              />
-            </label>
-          </div>
-        </div>
-      )}
+      <ModelEditModal
+        model={editOpen ? model : null}
+        onClose={() => setEditOpen(false)}
+      />
     </div>
   );
 }

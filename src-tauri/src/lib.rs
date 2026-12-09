@@ -98,6 +98,7 @@ pub fn run() {
             commands::delete_model,
             commands::set_model_enabled,
             commands::update_model_capabilities,
+    commands::update_model,
             commands::get_search_config,
             commands::set_search_config,
             commands::test_search,

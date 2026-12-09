@@ -503,21 +503,40 @@ pub async fn refresh_models(
                         continue;
                     };
                     let kind = info.kind.unwrap_or_else(|| db::classify_model(id));
+                    let category = info
+                        .category
+                        .clone()
+                        .unwrap_or_else(|| kind_and_category(kind).1.to_string());
+                    let input_modalities = if info.vision {
+                        "text,image"
+                    } else {
+                        "text"
+                    };
+                    let output_modalities = if category == "image" {
+                        "image,text"
+                    } else {
+                        "text"
+                    };
+                    // Manual edits win: rows saved from the model dialog keep
+                    // their values, the catalog only fills untouched models.
                     c.execute(
                         "UPDATE models
                          SET kind = ?1, vision = ?2, tools = ?3, reasoning = ?4,
-                             context_tokens = COALESCE(?5, context_tokens),
-                             max_output_tokens = COALESCE(?6, max_output_tokens),
-                             price_input = COALESCE(?7, price_input),
-                             price_output = COALESCE(?8, price_output),
-                             price_cache_read = COALESCE(?9, price_cache_read),
-                             category = COALESCE(?10, category)
-                         WHERE provider_id = ?11 AND model_id = ?12",
+                             input_modalities = ?5, output_modalities = ?6,
+                             context_tokens = COALESCE(?7, context_tokens),
+                             max_output_tokens = COALESCE(?8, max_output_tokens),
+                             price_input = COALESCE(?9, price_input),
+                             price_output = COALESCE(?10, price_output),
+                             price_cache_read = COALESCE(?11, price_cache_read),
+                             category = COALESCE(?12, category)
+                         WHERE provider_id = ?13 AND model_id = ?14 AND user_edited = 0",
                         params![
                             kind,
                             if info.vision { 1 } else { 0 },
                             if info.tools { 1 } else { 0 },
                             if info.reasoning { 1 } else { 0 },
+                            input_modalities,
+                            output_modalities,
                             info.context,
                             info.output,
                             info.price_input,
@@ -564,9 +583,15 @@ pub fn add_model(
     let (kind, category) = kind_and_category(&kind);
     with_db(&state, |c| {
         db::upsert_model(c, &provider_id, model_id, kind)?;
+        let output_modalities = if category == "image" {
+            "image,text"
+        } else {
+            "text"
+        };
         c.execute(
-            "UPDATE models SET category = ?1 WHERE provider_id = ?2 AND model_id = ?3",
-            params![category, provider_id, model_id],
+            "UPDATE models SET category = ?1, input_modalities = 'text', output_modalities = ?2
+             WHERE provider_id = ?3 AND model_id = ?4",
+            params![category, output_modalities, provider_id, model_id],
         )?;
         Ok(())
     })
@@ -590,7 +615,7 @@ pub fn set_model_kind(
     let (kind, category) = kind_and_category(&kind);
     with_db(&state, |c| {
         c.execute(
-            "UPDATE models SET kind = ?1, category = ?2 WHERE id = ?3",
+            "UPDATE models SET kind = ?1, category = ?2, user_edited = 1 WHERE id = ?3",
             params![kind, category, id],
         )?;
         Ok(())
@@ -779,6 +804,140 @@ pub fn update_model_capabilities(
         )?;
         Ok(())
     })
+}
+
+fn modalities_include(csv: &str, name: &str) -> bool {
+    csv.split(',')
+        .any(|item| item.trim().eq_ignore_ascii_case(name))
+}
+
+fn normalise_modalities(csv: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for item in csv.split(',') {
+        let item = item.trim().to_lowercase();
+        if !matches!(item.as_str(), "text" | "image" | "audio" | "video") {
+            continue;
+        }
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    if out.is_empty() {
+        out.push("text".to_string());
+    }
+    out.join(",")
+}
+
+/// Save the per-model settings edited in the model dialog. Keys that are
+/// absent keep their current value; an explicit `null` clears an optional one.
+#[tauri::command]
+pub fn update_model(
+    state: State<'_, AppState>,
+    id: String,
+    patch: serde_json::Value,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    {
+        let c = &conn;
+        let Some(mut model) = db::get_model(c, &id).map_err(|e| e.to_string())? else {
+            return Err("model not found".to_string());
+        };
+        if let Some(value) = patch.get("modelId").and_then(|v| v.as_str()) {
+            let value = value.trim();
+            if !value.is_empty() && value != model.model_id {
+                let clash: i64 = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM models WHERE provider_id = ?1 AND model_id = ?2",
+                        params![model.provider_id, value],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if clash > 0 {
+                    return Err(format!(
+                        "model \"{value}\" is already added for this provider"
+                    ));
+                }
+                model.model_id = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("displayName") {
+            model.display_name = value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(value) = patch.get("category").and_then(|v| v.as_str()) {
+            let (kind, category) = kind_and_category(value);
+            model.kind = kind.to_string();
+            model.category = Some(category.to_string());
+        }
+        if let Some(value) = patch.get("inputModalities").and_then(|v| v.as_str()) {
+            if !value.trim().is_empty() {
+                model.input_modalities = value.trim().to_string();
+            }
+        }
+        if let Some(value) = patch.get("outputModalities").and_then(|v| v.as_str()) {
+            if !value.trim().is_empty() {
+                model.output_modalities = value.trim().to_string();
+            }
+        }
+        if let Some(value) = patch.get("tools").and_then(|v| v.as_bool()) {
+            model.tools = value;
+        }
+        if let Some(value) = patch.get("reasoning").and_then(|v| v.as_bool()) {
+            model.reasoning = value;
+        }
+        if patch.get("contextTokens").is_some() {
+            model.context_tokens = patch["contextTokens"].as_i64();
+        }
+        if patch.get("maxOutputTokens").is_some() {
+            model.max_output_tokens = patch["maxOutputTokens"].as_i64();
+        }
+        if patch.get("priceInput").is_some() {
+            model.price_input = patch["priceInput"].as_f64();
+        }
+        if patch.get("priceOutput").is_some() {
+            model.price_output = patch["priceOutput"].as_f64();
+        }
+        if patch.get("priceCacheRead").is_some() {
+            model.price_cache_read = patch["priceCacheRead"].as_f64();
+        }
+        if let Some(value) = patch.get("toolsJson") {
+            model.tools_json = value.as_str().map(str::to_string);
+        }
+        model.input_modalities = normalise_modalities(&model.input_modalities);
+        model.output_modalities = normalise_modalities(&model.output_modalities);
+        model.vision = modalities_include(&model.input_modalities, "image");
+        c.execute(
+            "UPDATE models SET model_id = ?1, display_name = ?2, kind = ?3, category = ?4,
+                 input_modalities = ?5, output_modalities = ?6, vision = ?7, tools = ?8,
+                 reasoning = ?9, context_tokens = ?10, max_output_tokens = ?11,
+                 price_input = ?12, price_output = ?13, price_cache_read = ?14,
+                 tools_json = ?15, user_edited = 1
+             WHERE id = ?16",
+            params![
+                model.model_id,
+                model.display_name,
+                model.kind,
+                model.category,
+                model.input_modalities,
+                model.output_modalities,
+                if model.vision { 1 } else { 0 },
+                if model.tools { 1 } else { 0 },
+                if model.reasoning { 1 } else { 0 },
+                model.context_tokens,
+                model.max_output_tokens,
+                model.price_input,
+                model.price_output,
+                model.price_cache_read,
+                model.tools_json,
+                model.id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 #[tauri::command]

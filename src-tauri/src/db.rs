@@ -279,6 +279,27 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             [],
         );
     }
+    // Per-model settings that used to live as a bare `vision` flag. The
+    // modalities are the source of truth now; `vision` stays as the derived
+    // image-input flag so older code paths keep working.
+    let needs_modality_backfill = !has_column(conn, "models", "input_modalities");
+    add_column(conn, "models", "display_name", "TEXT");
+    add_column(conn, "models", "input_modalities", "TEXT");
+    add_column(conn, "models", "output_modalities", "TEXT");
+    add_column(conn, "models", "tools_json", "TEXT");
+    add_column(conn, "models", "user_edited", "INTEGER NOT NULL DEFAULT 0");
+    if needs_modality_backfill {
+        let _ = conn.execute(
+            "UPDATE models SET input_modalities =
+                CASE WHEN vision = 1 THEN 'text,image' ELSE 'text' END",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE models SET output_modalities =
+                CASE WHEN category = 'image' THEN 'image,text' ELSE 'text' END",
+            [],
+        );
+    }
     let _ = reclassify_models(conn);
     migrate_message_tree(conn);
     migrate_messages_fts(conn);
@@ -617,6 +638,10 @@ pub struct Model {
     pub price_cache_read: Option<f64>,
     pub category: Option<String>,
     pub created_at: i64,
+    pub display_name: Option<String>,
+    pub input_modalities: String,
+    pub output_modalities: String,
+    pub tools_json: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -785,6 +810,42 @@ pub fn get_provider(conn: &Connection, id: &str) -> rusqlite::Result<Option<Prov
     .optional()
 }
 
+pub fn get_model(conn: &Connection, id: &str) -> rusqlite::Result<Option<Model>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, provider_id, model_id, kind, enabled, vision, tools, reasoning,
+                context_tokens, max_output_tokens, price_input, price_output,
+                price_cache_read, category, created_at,
+                display_name, COALESCE(input_modalities, 'text'),
+                COALESCE(output_modalities, 'text'), tools_json
+         FROM models WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query(params![id])?;
+    let Some(r) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(Model {
+        id: r.get(0)?,
+        provider_id: r.get(1)?,
+        model_id: r.get(2)?,
+        kind: r.get(3)?,
+        enabled: r.get::<_, i64>(4)? != 0,
+        vision: r.get::<_, i64>(5)? != 0,
+        tools: r.get::<_, i64>(6)? != 0,
+        reasoning: r.get::<_, i64>(7)? != 0,
+        context_tokens: r.get(8)?,
+        max_output_tokens: r.get(9)?,
+        price_input: r.get(10)?,
+        price_output: r.get(11)?,
+        price_cache_read: r.get(12)?,
+        category: r.get(13)?,
+        created_at: r.get(14)?,
+        display_name: r.get(15)?,
+        input_modalities: r.get(16)?,
+        output_modalities: r.get(17)?,
+        tools_json: r.get(18)?,
+    }))
+}
+
 pub fn list_models(
     conn: &Connection,
     provider_id: Option<&str>,
@@ -793,7 +854,9 @@ pub fn list_models(
     let mut stmt = conn.prepare(
         "SELECT id, provider_id, model_id, kind, enabled, vision, tools, reasoning,
                 context_tokens, max_output_tokens, price_input, price_output,
-                price_cache_read, category, created_at
+                price_cache_read, category, created_at,
+                display_name, COALESCE(input_modalities, 'text'),
+                COALESCE(output_modalities, 'text'), tools_json
          FROM models
          WHERE (:provider IS NULL OR provider_id = :provider)
            AND (:kind IS NULL OR kind = :kind)
@@ -821,6 +884,10 @@ pub fn list_models(
                 price_cache_read: r.get(12)?,
                 category: r.get(13)?,
                 created_at: r.get(14)?,
+                display_name: r.get(15)?,
+                input_modalities: r.get(16)?,
+                output_modalities: r.get(17)?,
+                tools_json: r.get(18)?,
             })
         },
     )?;
@@ -1849,6 +1916,24 @@ pub fn model_capabilities(
                 r.get::<_, i64>(2)? != 0,
             ))
         },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn model_profile(
+    conn: &Connection,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<(String, String, Option<String>)> {
+    conn.query_row(
+        "SELECT COALESCE(input_modalities, 'text'),
+                COALESCE(output_modalities, 'text'),
+                tools_json
+         FROM models WHERE provider_id = ?1 AND model_id = ?2 LIMIT 1",
+        params![provider_id, model_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .optional()
     .ok()
