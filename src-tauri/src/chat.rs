@@ -425,8 +425,8 @@ pub async fn send_chat(
         None
     };
 
-    // Subagents run one nested, tool-free completion with a fresh context, so
-    // depth is naturally one: the child cannot spawn children.
+    // Subagents run a short nested loop with read-only tools only, so depth is
+    // naturally one: the child cannot spawn children or mutate anything.
     let subagents_enabled = tools_supported;
     let browser_section = if subagents_enabled {
         Some(
@@ -443,10 +443,13 @@ pub async fn send_chat(
     let subagents_section = if subagents_enabled {
         Some(
             "\n\n## Subagents\n\
-             You can delegate a self-contained subtask with `spawn_subagent`. The subagent gets its \
-             own fresh context and no tools, and returns only its final answer. Give it everything \
-             it needs: the goal, the constraints and the expected output. Use it for independent \
-             research or writing that would otherwise flood this conversation.\n",
+             You can delegate a self-contained research subtask with `spawn_subagent`. The subagent gets \
+             its own fresh context and read-only tools (file listing and reading, project and web search, \
+             URL reading, the dock browser, memory search, skills), and returns only its report with file \
+             paths and line numbers. It cannot edit files, run commands or spawn another subagent. Give it \
+             everything it needs: the goal, the constraints and the expected output. Use it for \
+             independent research that would otherwise flood this conversation, then apply changes \
+             yourself.\n",
         )
     } else {
         None
@@ -1261,7 +1264,7 @@ fn tool_definitions(job: &StreamJob) -> Value {
             "type": "function",
             "function": {
                 "name": "spawn_subagent",
-                "description": "Delegate one self-contained subtask to a subagent with a fresh context and no tools. It returns only its final answer. Give it the complete goal, constraints, relevant facts and expected output, because it cannot see this conversation. Use it for independent research or writing, not for multi-step work that needs tools.",
+                "description": "Delegate one self-contained research subtask to a subagent with a fresh context. The subagent can use read-only tools (file listing and reading, project and web search, URL reading, the dock browser, memory search, skills) and returns only its compressed report with file paths and line numbers. It cannot edit files, run commands or spawn another subagent. Give it the complete goal, constraints, relevant facts and expected output, because it cannot see this conversation.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2048,9 +2051,388 @@ fn resolve_role_target(state: &AppState, role: &str) -> Result<(db::Provider, St
     Ok((provider, chosen.1))
 }
 
-const SUBAGENT_SYSTEM: &str = "You are a focused subagent inside a larger assistant. You see only \
-the task below, so work from it alone. Do not ask questions back. Do not mention that you are a \
-subagent. Return a complete, self-contained result in the requested format.";
+/// Read-only tools a subagent may call on its own. Everything that mutates
+/// state, runs commands, drives the GUI or spawns another subagent stays with
+/// the parent, so a subagent can never trigger an approval prompt.
+const SUBAGENT_READ_ONLY_TOOLS: [&str; 14] = [
+    "workspace_list_files",
+    "workspace_search",
+    "workspace_read_file",
+    "host_list_files",
+    "host_read_file",
+    "web_search",
+    "read_url",
+    "browser_tabs",
+    "browser_read",
+    "browser_open",
+    "browser_search",
+    "memory_search",
+    "memory_list",
+    "skill_load",
+];
+
+const SUBAGENT_MAX_STEPS: usize = 8;
+const SUBAGENT_MAX_CHARS: usize = 12_000;
+const SUBAGENT_TOOL_CHARS: usize = 6_000;
+const SUBAGENT_MAX_TOKENS: u32 = 4000;
+const SUBAGENT_TEMPERATURE: f64 = 0.3;
+
+const SUBAGENT_SYSTEM: &str = "You are a research subagent inside a larger assistant. You see only \
+the task below, so work from it alone. Do not ask questions back and do not mention that you are a \
+subagent.\n\n\
+You have read-only tools: file listing and reading, project and web search, URL reading, the dock \
+browser, memory search and skills. Use them to gather facts instead of guessing. You cannot edit \
+files, run commands or change any state, so never promise to do so.\n\n\
+Finish with one compressed, structured report for the parent assistant: the facts you found, exact \
+file paths with line numbers where relevant, command or search results that matter, and any gaps. \
+Do not paste whole files back, do not repeat the task text, and do not add filler.";
+
+struct SubagentCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Keep only the read-only tools that the current chat and model already allow.
+/// The parent's own definitions are reused, so per-chat, per-model and global
+/// switches apply unchanged, and `spawn_subagent` is filtered out by the
+/// allowlist itself, which keeps the recursion depth at one.
+fn subagent_tool_definitions(parent: &StreamJob) -> Value {
+    let definitions = tool_definitions(parent);
+    let filtered: Vec<Value> = definitions
+        .as_array()
+        .map(|array| {
+            array
+                .iter()
+                .filter(|definition| {
+                    definition["function"]["name"]
+                        .as_str()
+                        .is_some_and(|name| SUBAGENT_READ_ONLY_TOOLS.contains(&name))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Array(filtered)
+}
+
+async fn subagent_json(request: reqwest::RequestBuilder) -> Result<Value, String> {
+    let response = request
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(provider_error(status, &text));
+    }
+    serde_json::from_str(&text)
+        .map_err(|_| "unexpected response from the provider".to_string())
+}
+
+/// One non-streaming request for the subagent. The history is kept in the
+/// OpenAI shape and converted per provider with the same helpers the chat
+/// adapters use.
+async fn subagent_completion(
+    parent: &StreamJob,
+    provider: &db::Provider,
+    model: &str,
+    messages: &[Value],
+    tools: &Value,
+    with_tools: bool,
+) -> Result<(String, Vec<SubagentCall>), String> {
+    let base = provider.base_url.trim().trim_end_matches('/');
+    match provider.kind.as_str() {
+        "openai" => {
+            let url = format!("{base}/chat/completions");
+            let mut body = json!({
+                "model": model,
+                "stream": false,
+                "temperature": SUBAGENT_TEMPERATURE,
+                "messages": messages,
+            });
+            if with_tools {
+                if let Some(list) = tools.as_array().filter(|list| !list.is_empty()) {
+                    body["tools"] = Value::Array(list.clone());
+                    body["tool_choice"] = json!("auto");
+                }
+            }
+            let mut request = parent.client.post(&url).json(&body);
+            if let Some(key) = state::get_api_key(&provider.id) {
+                request = request.bearer_auth(key);
+            }
+            // Reasoning-only endpoints reject `temperature`; retry once without it.
+            let value = match subagent_json(request).await {
+                Ok(value) => value,
+                Err(error)
+                    if error.starts_with("HTTP 400") && body.get("temperature").is_some() =>
+                {
+                    if let Some(map) = body.as_object_mut() {
+                        map.remove("temperature");
+                    }
+                    let mut retry = parent.client.post(&url).json(&body);
+                    if let Some(key) = state::get_api_key(&provider.id) {
+                        retry = retry.bearer_auth(key);
+                    }
+                    subagent_json(retry).await?
+                }
+                Err(error) => return Err(error),
+            };
+            let message = &value["choices"][0]["message"];
+            let text = message["content"].as_str().unwrap_or("").trim().to_string();
+            let calls = message["tool_calls"]
+                .as_array()
+                .map(|array| {
+                    array
+                        .iter()
+                        .map(|call| SubagentCall {
+                            id: call["id"]
+                                .as_str()
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                            name: call["function"]["name"]
+                                .as_str()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                            arguments: normalise_arguments(
+                                call["function"]["arguments"].as_str().unwrap_or("{}"),
+                            ),
+                        })
+                        .filter(|call| !call.name.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok((text, calls))
+        }
+        "anthropic" => {
+            let (system, conversation) = anthropic_messages(messages);
+            let url = format!("{base}/messages");
+            let mut body = json!({
+                "model": model,
+                "max_tokens": SUBAGENT_MAX_TOKENS,
+                "temperature": SUBAGENT_TEMPERATURE,
+                "messages": conversation,
+            });
+            if !system.is_empty() {
+                body["system"] = json!(system);
+            }
+            if with_tools {
+                let definitions = anthropic_tool_definitions(tools);
+                if !definitions.is_empty() {
+                    body["tools"] = Value::Array(definitions);
+                }
+            }
+            let mut request = parent
+                .client
+                .post(&url)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body);
+            if let Some(key) = state::get_api_key(&provider.id) {
+                request = request.header("x-api-key", key);
+            }
+            let value = subagent_json(request).await?;
+            let mut text = String::new();
+            let mut calls = Vec::new();
+            for block in value["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            {
+                match block["type"].as_str() {
+                    Some("text") => text.push_str(block["text"].as_str().unwrap_or("")),
+                    Some("tool_use") => calls.push(SubagentCall {
+                        id: block["id"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                        name: block["name"].as_str().unwrap_or("").trim().to_string(),
+                        arguments: block["input"].to_string(),
+                    }),
+                    _ => {}
+                }
+            }
+            let calls = calls
+                .into_iter()
+                .filter(|call| !call.name.is_empty())
+                .collect();
+            Ok((text.trim().to_string(), calls))
+        }
+        "gemini" | "vertex" => {
+            let (system, conversation) = gemini_contents(messages);
+            let mut vertex_config = None;
+            let url = if provider.kind == "vertex" {
+                let config = {
+                    let conn = parent.sub_state.db.lock().map_err(|e| e.to_string())?;
+                    vertex::load_config(&conn, &provider.id)
+                        .ok_or_else(|| "the Vertex AI provider is not configured".to_string())?
+                };
+                let model_name = model
+                    .trim()
+                    .trim_start_matches("models/")
+                    .strip_prefix("publishers/google/models/")
+                    .unwrap_or(model);
+                let url = format!(
+                    "{}/publishers/google/models/{}:generateContent",
+                    vertex::endpoint_base(&config),
+                    model_name
+                );
+                vertex_config = Some(config);
+                url
+            } else {
+                format!(
+                    "{base}/models/{}:generateContent",
+                    gemini_model_name(model)
+                )
+            };
+            let mut body = json!({
+                "contents": conversation,
+                "generationConfig": {
+                    "maxOutputTokens": SUBAGENT_MAX_TOKENS,
+                    "temperature": SUBAGENT_TEMPERATURE,
+                },
+            });
+            if !system.is_empty() {
+                body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+            }
+            if with_tools {
+                let definitions = gemini_tool_definitions(tools);
+                if !definitions.is_empty() {
+                    body["tools"] = json!([{ "functionDeclarations": definitions }]);
+                }
+            }
+            let mut request = parent.client.post(&url).json(&body);
+            if let Some(config) = vertex_config.as_ref() {
+                let token = vertex::access_token(
+                    &parent.sub_state.client,
+                    &parent.sub_state.vertex_tokens,
+                    &provider.id,
+                    config,
+                    false,
+                )
+                .await?;
+                request = request.bearer_auth(token);
+            } else if let Some(key) = state::get_api_key(&provider.id) {
+                request = request.header("x-goog-api-key", key);
+            }
+            let value = subagent_json(request).await?;
+            let mut text = String::new();
+            let mut calls = Vec::new();
+            for part in value["candidates"][0]["content"]["parts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            {
+                if let Some(chunk) = part["text"].as_str() {
+                    text.push_str(chunk);
+                } else if let Some(call) = part.get("functionCall") {
+                    let name = call["name"].as_str().unwrap_or("").trim().to_string();
+                    if !name.is_empty() {
+                        calls.push(SubagentCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name,
+                            arguments: call["args"].to_string(),
+                        });
+                    }
+                }
+            }
+            Ok((text.trim().to_string(), calls))
+        }
+        other => Err(format!("provider kind '{other}' is not supported by subagents")),
+    }
+}
+
+/// Short read-only tool loop for one subagent. Everything stays in memory: no
+/// message rows, no agent steps and no approval prompts. The step budget ends
+/// with a tools-disabled request so the parent always gets a text summary.
+async fn run_subagent_loop(
+    parent: &StreamJob,
+    provider: &db::Provider,
+    model: &str,
+    task: &str,
+) -> Result<(String, Vec<(String, usize)>), String> {
+    let tools = subagent_tool_definitions(parent);
+    let mut messages = vec![
+        json!({ "role": "system", "content": SUBAGENT_SYSTEM }),
+        json!({ "role": "user", "content": task }),
+    ];
+    let mut tally: BTreeMap<String, usize> = BTreeMap::new();
+    let mut summary = String::new();
+
+    for step in 0..SUBAGENT_MAX_STEPS {
+        if parent.cancel.load(Ordering::SeqCst) {
+            return Err("cancelled by the user".to_string());
+        }
+        // The last step is a plain request, so the subagent cannot end on a
+        // tool call without a written summary.
+        let with_tools = step + 1 < SUBAGENT_MAX_STEPS;
+        let (text, calls) =
+            subagent_completion(parent, provider, model, &messages, &tools, with_tools).await?;
+        let round_text = text.trim().to_string();
+        if !round_text.is_empty() {
+            summary = round_text.clone();
+        }
+        let calls: Vec<SubagentCall> = calls
+            .into_iter()
+            .filter(|call| SUBAGENT_READ_ONLY_TOOLS.contains(&call.name.as_str()))
+            .collect();
+        if calls.is_empty() {
+            break;
+        }
+
+        let assistant_calls: Vec<Value> = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments }
+                })
+            })
+            .collect();
+        messages.push(json!({
+            "role": "assistant",
+            "content": if round_text.is_empty() { Value::Null } else { Value::String(round_text) },
+            "tool_calls": assistant_calls,
+        }));
+
+        for call in &calls {
+            if parent.cancel.load(Ordering::SeqCst) {
+                return Err("cancelled by the user".to_string());
+            }
+            let args: Value =
+                serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+            *tally.entry(call.name.clone()).or_insert(0) += 1;
+            let output = match tokio::time::timeout(
+                Duration::from_secs(120),
+                parent.execute_tool(&call.id, &call.name, &args),
+            )
+            .await
+            {
+                Ok(output) => truncate_tool_output(output, SUBAGENT_TOOL_CHARS),
+                Err(_) => format!("{} timed out after 120s", call.name),
+            };
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": output,
+            }));
+        }
+    }
+
+    if summary.trim().is_empty() {
+        // The loop ran out of steps or returned nothing usable: ask once more
+        // without tools so the parent gets something to act on.
+        let (text, _) =
+            subagent_completion(parent, provider, model, &messages, &tools, false).await?;
+        summary = text;
+    }
+
+    Ok((summary, tally.into_iter().collect()))
+}
 
 fn url_encode(value: &str) -> String {
     let mut out = String::new();
@@ -2946,18 +3328,26 @@ impl StreamJob {
                     Ok(target) => target,
                     Err(e) => return format!("spawn_subagent failed: {e}"),
                 };
-                let run = crate::complete::complete(
-                    &self.sub_state,
-                    &provider,
-                    &model,
-                    Some(SUBAGENT_SYSTEM),
-                    task,
-                    4000,
-                    0.3,
-                );
+                // The loop calls back into `execute_tool` for its read-only
+                // tools, so the future is boxed to keep the type finite.
+                let run = Box::pin(run_subagent_loop(self, &provider, &model, task));
                 match tokio::time::timeout(Duration::from_secs(300), run).await {
-                    Ok(Ok(text)) if !text.trim().is_empty() => {
-                        let text: String = text.chars().take(12000).collect();
+                    Ok(Ok((text, tally))) if !text.trim().is_empty() => {
+                        let tally_line = if tally.is_empty() {
+                            String::new()
+                        } else {
+                            let used = tally
+                                .iter()
+                                .map(|(name, count)| format!("{name} x{count}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("\n\n[tools: {used}]")
+                        };
+                        // The tally is kept whole: it is what proves the subagent
+                        // actually searched instead of guessing.
+                        let budget = SUBAGENT_MAX_CHARS.saturating_sub(tally_line.chars().count());
+                        let mut text: String = text.chars().take(budget).collect();
+                        text.push_str(&tally_line);
                         format!("{title} ({model}):\n\n{text}")
                     }
                     Ok(Ok(_)) => "spawn_subagent: the subagent returned an empty answer".to_string(),
