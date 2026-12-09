@@ -45,6 +45,8 @@ pub struct AppState {
     pub vertex_tokens: vertex::TokenCache,
     pub pty: Arc<Mutex<HashMap<String, crate::terminal::PtySession>>>,
     pub lsp: Arc<Mutex<HashMap<String, crate::lsp::LspSession>>>,
+    /// Open dock browser tabs, newest activity first after sorting.
+    pub browsers: Arc<Mutex<Vec<crate::browser::BrowserTabInfo>>>,
 }
 
 impl AppState {
@@ -68,6 +70,7 @@ impl AppState {
             vertex_tokens: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(Mutex::new(HashMap::new())),
             lsp: Arc::new(Mutex::new(HashMap::new())),
+            browsers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -84,6 +87,7 @@ impl AppState {
             vertex_tokens: self.vertex_tokens.clone(),
             pty: self.pty.clone(),
             lsp: self.lsp.clone(),
+            browsers: self.browsers.clone(),
         }
     }
 }

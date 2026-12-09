@@ -527,6 +527,27 @@ export default function App() {
               );
             }
           }),
+        () =>
+          listen<{ url: string }>("browser://open", (e) => {
+            const store = useStore.getState();
+            const existing = store.dockTabs.find((tab) => tab.kind === "browser");
+            if (existing) {
+              store.setActiveDockTab(existing.id);
+              void api.browserNavigate(`browser_${existing.id}`, e.payload.url);
+            } else {
+              store.openDockTab("browser", { url: e.payload.url });
+            }
+          }),
+        () =>
+          listen<{ url: string }>("browser://navigate", (e) => {
+            const store = useStore.getState();
+            const existing = store.dockTabs.find((tab) => tab.kind === "browser");
+            if (existing) {
+              void api.browserNavigate(`browser_${existing.id}`, e.payload.url);
+            } else {
+              store.openDockTab("browser", { url: e.payload.url });
+            }
+          }),
       ];
 
       for (const register of handlers) {
