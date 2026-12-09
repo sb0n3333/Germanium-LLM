@@ -239,6 +239,8 @@ prices and categories are applied automatically. You can also add any model manu
 ### Shipped in 0.2.1.9
 
 - **Skills**: local Markdown instruction files, global in the app data folder and per project in `.germanium/skills`. The model sees only the names and descriptions and loads a skill with `skill_load` when a task matches. A new Skills tab lists them, opens both folders and deletes entries.
+- **Plugins**: local-only MCP packages. A folder with `plugin.json` describes one or more MCP servers; enable it in Settings and its tools appear as `mcp__<name>__<tool>`. Projects can keep their own plugins in `.germanium/plugins`. Nothing is downloaded and there is no registry.
+- **Subagents**: `spawn_subagent` delegates one self-contained subtask to a fresh, tool-free context (the fast model role) and returns only its answer as a tool step. Depth is one by construction.
 - **Background tool runs**: `host_run` and `run_shell` accept `background: true` and return an id at once. Finished output is injected into the next request; the chat shows a running pill and a finished row.
 - **Collapsible step groups**: a long agent turn keeps its replies inline and folds every run of tools and thoughts between them into one gray line (`Tool`/`Reasoning` for one, counts otherwise).
 - **Lazy message window**: long chats render the last 40 messages and load 40 more when you scroll up, with `content-visibility` and memoized bubbles.

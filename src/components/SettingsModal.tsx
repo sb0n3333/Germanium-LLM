@@ -24,6 +24,7 @@ import {
   type McpToolInfo,
   type Memory,
   type Model,
+  type PluginInfo,
   type Provider,
   type SkillInfo,
 } from "../lib/api";
@@ -79,6 +80,7 @@ export function SettingsModal() {
     { id: "assistants", label: t("assistants.title") },
     { id: "prompts", label: t("prompts.title") },
     { id: "skills", label: t("skills.title") },
+    { id: "plugins", label: t("plugins.title") },
     { id: "knowledge", label: t("knowledge.title") },
     { id: "integrations", label: t("settings.integrations") },
     { id: "tools", label: t("settings.tools") },
@@ -111,6 +113,7 @@ export function SettingsModal() {
           {tab === "assistants" && <AssistantsTab />}
           {tab === "prompts" && <PromptsTab />}
           {tab === "skills" && <SkillsTab />}
+          {tab === "plugins" && <PluginsTab />}
           {tab === "knowledge" && <KnowledgeTab />}
           {tab === "integrations" && <IntegrationsTab />}
           {tab === "tools" && <ToolsTab />}
@@ -1092,6 +1095,124 @@ function SkillsTab() {
                 </pre>
               )}
             </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PluginsTab() {
+  const { t } = useI18n();
+  const activeId = useStore((s) => s.activeId);
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const reload = async () => {
+    try {
+      setPlugins(await api.listPlugins(activeId));
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  useEffect(() => {
+    void reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId]);
+
+  const openFolder = async (source: string) => {
+    setBusy(true);
+    try {
+      await api.openPluginsFolder(source, activeId);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = async (plugin: PluginInfo, enabled: boolean) => {
+    setBusy(true);
+    try {
+      setPlugins(await api.setPluginEnabled(plugin.id, enabled, activeId));
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="max-w-2xl space-y-4">
+      <div>
+        <h3 className="text-[13.5px] font-medium">{t("plugins.title")}</h3>
+        <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-muted)]">
+          {t("plugins.hint")}
+        </p>
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        <Button onClick={() => void openFolder("global")} disabled={busy}>
+          {t("plugins.openGlobal")}
+        </Button>
+        <Button onClick={() => void openFolder("project")} disabled={busy}>
+          {t("plugins.openProject")}
+        </Button>
+        <Button onClick={() => void reload()} disabled={busy}>
+          <RefreshCw size={14} /> {t("skills.refresh")}
+        </Button>
+      </div>
+
+      {error && <p className="text-[12px] text-[var(--danger)]">{error}</p>}
+
+      {plugins.length === 0 ? (
+        <p className="rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-[12px] text-[var(--text-faint)]">
+          {t("plugins.empty")}
+        </p>
+      ) : (
+        <div className="space-y-1.5">
+          {plugins.map((plugin) => (
+            <label
+              key={`${plugin.source}:${plugin.id}`}
+              className="flex cursor-pointer items-start gap-3 rounded-lg border border-[var(--border)] px-3 py-2"
+            >
+              <input
+                type="checkbox"
+                checked={plugin.enabled}
+                onChange={(event) => void toggle(plugin, event.target.checked)}
+                disabled={busy}
+                className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+              />
+              <span className="min-w-0 flex-1">
+                <span className="text-[13px] text-[var(--text)]">
+                  {plugin.name}
+                </span>
+                {plugin.version && (
+                  <span className="ml-1.5 text-[11px] text-[var(--text-faint)]">
+                    v{plugin.version}
+                  </span>
+                )}
+                <span className="ml-2 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10px] text-[var(--text-faint)]">
+                  {plugin.source === "project"
+                    ? t("skills.project")
+                    : t("skills.global")}
+                </span>
+                <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                  {plugin.description || plugin.id}
+                </p>
+                <p className="mt-0.5 truncate text-[10.5px] text-[var(--text-faint)]">
+                  {plugin.path}
+                </p>
+              </span>
+              <span className="shrink-0 text-[10.5px] text-[var(--text-faint)]">
+                {t("plugins.serverCount", { count: plugin.servers })}
+              </span>
+            </label>
           ))}
         </div>
       )}

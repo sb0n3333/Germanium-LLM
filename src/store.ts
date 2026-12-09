@@ -42,6 +42,7 @@ export type SettingsTab =
   | "assistants"
   | "prompts"
   | "skills"
+  | "plugins"
   | "knowledge"
   | "integrations"
   | "tools";

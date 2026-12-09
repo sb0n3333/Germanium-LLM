@@ -47,6 +47,9 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Working directory for the spawned process; empty means inherit.
+    #[serde(default)]
+    pub cwd: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -124,6 +127,12 @@ pub fn load_with_secrets(conn: &Connection) -> Vec<McpServerConfig> {
         let stored = state::get_mcp_headers(&server_key(server));
         for (name, value) in stored {
             server.headers.entry(name).or_insert(value);
+        }
+    }
+    // Locally installed plugins are materialised by `plugins::sync`.
+    if let Some(raw) = db::get_setting(conn, crate::plugins::SERVERS_SETTING) {
+        if let Ok(extra) = serde_json::from_str::<Vec<McpServerConfig>>(&raw) {
+            servers.extend(extra);
         }
     }
     servers
@@ -268,6 +277,9 @@ impl McpClient {
         let label = server_label(config);
 
         let mut command = build_command(config);
+        if !config.cwd.trim().is_empty() {
+            command.current_dir(config.cwd.trim());
+        }
         for (key, value) in &config.env {
             command.env(key, value);
         }
@@ -909,7 +921,7 @@ pub fn build_tool_info(server_key: &str, server_label: &str, tool: &Value) -> Op
 #[tauri::command]
 pub fn get_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServerConfig>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    Ok(load_with_secrets(&conn))
+    Ok(load(&conn))
 }
 
 #[tauri::command]
@@ -919,7 +931,7 @@ pub fn set_mcp_servers(
 ) -> Result<Vec<McpServerConfig>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     save(&conn, &servers)?;
-    Ok(load_with_secrets(&conn))
+    Ok(load(&conn))
 }
 
 #[tauri::command]

@@ -19,6 +19,7 @@ mod memory;
 mod patch;
 mod permissions;
 mod plan;
+mod plugins;
 mod sandbox;
 mod search;
 mod skills;
@@ -78,6 +79,9 @@ pub fn run() {
             }
             let conn = rusqlite::Connection::open(db_path)?;
             db::init(&conn)?;
+            // Materialise enabled local plugins before the first chat request.
+            let project = workspace::load_root(&conn, None).map(std::path::PathBuf::from);
+            let _ = plugins::sync(&dir, project.as_deref(), &conn);
             app.manage(state::AppState::new(conn));
             tray::setup(app.handle())?;
             tasks::start_scheduler(app.handle().clone());
@@ -118,6 +122,9 @@ pub fn run() {
             skills::skills_read,
             skills::skills_open_folder,
             skills::skills_delete,
+            plugins::plugins_list,
+            plugins::plugins_set_enabled,
+            plugins::plugins_open_folder,
             mcp::get_mcp_servers,
             mcp::set_mcp_servers,
             mcp::test_mcp_server,

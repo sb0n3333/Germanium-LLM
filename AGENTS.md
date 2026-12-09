@@ -54,6 +54,7 @@ src-tauri/src/
   sse.rs                  byte-buffered SSE framing and incremental UTF-8 decoding
   patch.rs                multi-file unified-diff patch engine (fuzzy, atomic)
   plan.rs                 per-chat plan/todo list
+  plugins.rs              local plugin folders with plugin.json → MCP servers
   sandbox.rs              WSL Ubuntu run_shell sandbox
   host.rs                 Windows host files + PowerShell host_run
   mcp.rs                  MCP client: stdio, Streamable HTTP, legacy SSE
@@ -139,8 +140,10 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 - Host access is enabled by `settings["host.enabled"]`; the `host` tool switch is global (`tools.global.host`) and overridable per chat.
 - Cross-chat memory lives in the `memories` table. It is opt-in: the brain button in the chat header toggles the per-chat `memory` switch. When enabled, pinned/recent entries are injected into the system prompt (40 items / 4k chars cap) and the tools `memory_save`, `memory_search`, `memory_list`, `memory_delete` are exposed. `/remember <text>` saves directly from the composer. The Settings в†’ Tools memory editor provides add/edit/delete/clear and a global master switch.
 - `read_url`: fetches http(s) pages and returns cleaned text (3 MB / 120k chars limits).
+- `spawn_subagent`: one nested tool-free completion with a fresh context. The target is the `fast` model role, then `main`, then `chat.default`, then the first enabled chat model. Depth is naturally one because the child has no tools; the call is capped at 300 s / 4000 output tokens / 12000 returned characters. The result is a normal tool step titled by the optional `title` argument. Available whenever the model supports tools, and the system prompt gets a short Subagents section.
 - Skills (`skills.rs`): local Markdown instruction files. Global folder `%APPDATA%\com.sb0n3.germanium\skills`, per project `<root>\.germanium\skills`; a project skill overrides a global one with the same id. A skill is a folder with `SKILL.md` (or a plain `<id>.md`). Optional `---` frontmatter supplies `name` and `description`; otherwise the first heading and first paragraph are used. The system prompt gets only the index (id, name, description), the body is returned by `skill_load`. Commands: `skills_list`, `skills_read`, `skills_open_folder`, `skills_delete`. Tool switch `skills` (default on) is global and per chat.
 - MCP transports: stdio JSON-RPC, Streamable HTTP (`Mcp-Session-Id`, JSON or SSE responses), legacy SSE (`endpoint` event plus POST channel). Exposed names are `mcp__<server>__<tool>`.
+- Plugins (`plugins.rs`): local-only MCP packages. A folder with `plugin.json` describes one server at the top level (`name`, `description`, `version`, `transport`, `url`, `headers`, `command`, `args`, `env`) or several under `servers`. Global folder `%APPDATA%\com.sb0n3.germanium\plugins`, project folder `<root>\.germanium\plugins`; project wins on the same id. Enabled plugins are materialised into `settings["plugins.servers"]` with ids `plugin:<id>[:n]`; disabled ids live in `settings["plugins.disabled"]`. `mcp::load_with_secrets` appends those servers, so tools work without touching the MCP tab. The spawned process runs with the plugin folder as its cwd. There is no registry, marketplace or download.
 - MCP headers are stored in Windows Credential Manager (`mcp-headers:<server>`), not in the settings JSON.
 - Tool switches: global `settings["tools.global"]` (webSearch, sandbox, host, memory, mcp, readUrl, skills), per-server `enabled`, per-tool `disabledTools`, per-chat overrides in `conversations.tool_state_json`.
 - The system prompt includes an authoritative capabilities section; keep it in sync with actual tool availability.
@@ -218,7 +221,7 @@ Release history:
 - **0.2.1.6** lets the inline editor add and remove attachments, counts only text characters in the 500,000-character attachment hint, adds the tools-disabled final answer to the Anthropic and Gemini adapters, and validates the dialog text-file helpers.
 - **0.2.1.7** renders an agent run as an execution-order timeline (`reasoning`, intermediate `text` and `tool` entries in `steps_json`) instead of grouped cards, stops auto-scrolling when the user reads history, and moves the model picker into a portal with keyboard navigation so it cannot be covered by the preset grid.
 - **0.2.1.8** adds the per-model settings dialog (display name, type, input/output modalities, abilities, limits, prices, built-in tool filter), makes the modalities the source of truth instead of the bare `vision` flag, drives the `modalities` request field from the model, and makes catalog refresh non-destructive for manually edited models.
-- **0.2.1.9** adds local skills, model-initiated background tool runs with in-chat indicators, collapsible tool/thought groups between replies, and the lazy message window for long chats.
+- **0.2.1.9** adds local skills, local MCP plugins, model-initiated background tool runs with in-chat indicators, subagents as a nested tool-free completion, collapsible tool/thought groups between replies, and the lazy message window for long chats.
 
 Tool execution modes in `tools.rs`:
 - `classic` вЂ” one streaming request, in-memory tool loop, 45 s idle / 300 s per tool.

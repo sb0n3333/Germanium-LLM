@@ -425,6 +425,21 @@ pub async fn send_chat(
         None
     };
 
+    // Subagents run one nested, tool-free completion with a fresh context, so
+    // depth is naturally one: the child cannot spawn children.
+    let subagents_enabled = tools_supported;
+    let subagents_section = if subagents_enabled {
+        Some(
+            "\n\n## Subagents\n\
+             You can delegate a self-contained subtask with `spawn_subagent`. The subagent gets its \
+             own fresh context and no tools, and returns only its final answer. Give it everything \
+             it needs: the goal, the constraints and the expected output. Use it for independent \
+             research or writing that would otherwise flood this conversation.\n",
+        )
+    } else {
+        None
+    };
+
     let aimp_enabled = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         integrations::load(&conn).aimp_enabled
@@ -634,6 +649,9 @@ pub async fn send_chat(
     if let Some(section) = skills_section.as_deref() {
         system.push_str(section);
     }
+    if let Some(section) = subagents_section {
+        system.push_str(section);
+    }
     if !system.trim().is_empty() {
         messages.push(json!({ "role": "system", "content": system }));
     }
@@ -735,6 +753,8 @@ pub async fn send_chat(
         aimp: aimp_enabled,
         gui: gui_enabled,
         skills: skills_enabled,
+        subagents: subagents_enabled,
+        sub_state: state.snapshot(),
         workspace: workspace_root,
         mcp_bindings,
         mcp_tools,
@@ -1202,6 +1222,30 @@ fn tool_definitions(job: &StreamJob) -> Value {
                         }
                     },
                     "required": ["id"]
+                }
+            }
+        }));
+    }
+
+    if job.subagents {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "spawn_subagent",
+                "description": "Delegate one self-contained subtask to a subagent with a fresh context and no tools. It returns only its final answer. Give it the complete goal, constraints, relevant facts and expected output, because it cannot see this conversation. Use it for independent research or writing, not for multi-step work that needs tools.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": {
+                            "type": "string",
+                            "description": "Complete, self-contained instructions for the subagent"
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Short label for the timeline, for example `Research prices`"
+                        }
+                    },
+                    "required": ["task"]
                 }
             }
         }));
@@ -1859,6 +1903,65 @@ fn prune_screenshots(dir: &std::path::Path, keep: usize) {
 /// Per-model built-in tool switches act as an extra filter on top of the global
 /// and per-chat settings: a tool disabled on the model cannot be enabled from
 /// anywhere else.
+/// Resolve a one-shot completion target. Subagents prefer the `fast` role,
+/// then `main`, then the global default, then the first enabled chat model.
+fn resolve_role_target(state: &AppState, role: &str) -> Result<(db::Provider, String), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let providers = db::list_providers(&conn).map_err(|e| e.to_string())?;
+    let models = db::list_models(&conn, None, None).map_err(|e| e.to_string())?;
+    let parse = |value: &Value| -> Option<(String, String)> {
+        let provider_id = value.get("providerId")?.as_str()?.to_string();
+        let model = value.get("model")?.as_str()?.to_string();
+        (!provider_id.is_empty() && !model.is_empty()).then_some((provider_id, model))
+    };
+    let chat_model = |model: &db::Model| {
+        model.enabled
+            && match model.category.as_deref() {
+                Some(category) => category == "chat",
+                None => model.kind == "chat",
+            }
+    };
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(raw) = db::get_setting(&conn, "models.roles") {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+            for key in [role, "main"] {
+                if let Some(target) = map.get(key).and_then(parse) {
+                    candidates.push(target);
+                }
+            }
+        }
+    }
+    if let Some(raw) = db::get_setting(&conn, "chat.default") {
+        if let Some(target) = parse(&serde_json::from_str(&raw).unwrap_or(Value::Null)) {
+            candidates.push(target);
+        }
+    }
+    let chosen = candidates
+        .into_iter()
+        .find(|(provider_id, model)| {
+            models
+                .iter()
+                .any(|m| &m.provider_id == provider_id && &m.model_id == model && chat_model(m))
+                && providers.iter().any(|p| &p.id == provider_id)
+        })
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| chat_model(m) && providers.iter().any(|p| p.id == m.provider_id))
+                .map(|m| (m.provider_id.clone(), m.model_id.clone()))
+        })
+        .ok_or_else(|| "no enabled chat model for the subagent".to_string())?;
+    let provider = providers
+        .into_iter()
+        .find(|p| p.id == chosen.0)
+        .ok_or_else(|| "subagent provider not found".to_string())?;
+    Ok((provider, chosen.1))
+}
+
+const SUBAGENT_SYSTEM: &str = "You are a focused subagent inside a larger assistant. You see only \
+the task below, so work from it alone. Do not ask questions back. Do not mention that you are a \
+subagent. Return a complete, self-contained result in the requested format.";
+
 fn apply_model_tool_filter(settings: &mut tools::ToolSettings, raw: &str) {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
         return;
@@ -1943,6 +2046,9 @@ struct StreamJob {
     aimp: bool,
     gui: bool,
     skills: bool,
+    subagents: bool,
+    /// Full handle set for nested one-shot completions (subagents).
+    sub_state: AppState,
     workspace: Option<String>,
     mcp_bindings: Vec<McpBinding>,
     mcp_tools: Vec<McpToolInfo>,
@@ -2691,6 +2797,38 @@ impl StreamJob {
                 match fetch_url_text(&self.client, url).await {
                     Ok(text) => text,
                     Err(e) => format!("read_url failed: {e}"),
+                }
+            }
+            "spawn_subagent" => {
+                if !self.subagents {
+                    return "subagents are disabled for this session".to_string();
+                }
+                let task = args["task"].as_str().unwrap_or("").trim();
+                if task.is_empty() {
+                    return "spawn_subagent: empty task".to_string();
+                }
+                let title = args["title"].as_str().unwrap_or("Subagent").trim();
+                let (provider, model) = match resolve_role_target(&self.sub_state, "fast") {
+                    Ok(target) => target,
+                    Err(e) => return format!("spawn_subagent failed: {e}"),
+                };
+                let run = crate::complete::complete(
+                    &self.sub_state,
+                    &provider,
+                    &model,
+                    Some(SUBAGENT_SYSTEM),
+                    task,
+                    4000,
+                    0.3,
+                );
+                match tokio::time::timeout(Duration::from_secs(300), run).await {
+                    Ok(Ok(text)) if !text.trim().is_empty() => {
+                        let text: String = text.chars().take(12000).collect();
+                        format!("{title} ({model}):\n\n{text}")
+                    }
+                    Ok(Ok(_)) => "spawn_subagent: the subagent returned an empty answer".to_string(),
+                    Ok(Err(e)) => format!("spawn_subagent failed: {e}"),
+                    Err(_) => "spawn_subagent timed out after 300 seconds".to_string(),
                 }
             }
             "skill_load" => {

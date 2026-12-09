@@ -282,8 +282,20 @@ export type McpServerConfig = {
   command: string;
   args: string[];
   env: Record<string, string>;
+  cwd?: string;
   enabled: boolean;
   disabledTools: string[];
+};
+
+export type PluginInfo = {
+  id: string;
+  source: "global" | "project" | string;
+  name: string;
+  description: string;
+  version: string;
+  enabled: boolean;
+  path: string;
+  servers: number;
 };
 
 export type ToolExecutionMode = "classic" | "stepwise" | "opencode";
@@ -536,6 +548,26 @@ export const api = {
   ) =>
     invoke<void>("skills_delete", {
       id,
+      source,
+      conversationId: conversationId ?? null,
+    }),
+
+  listPlugins: (conversationId?: string | null) =>
+    invoke<PluginInfo[]>("plugins_list", {
+      conversationId: conversationId ?? null,
+    }),
+  setPluginEnabled: (
+    id: string,
+    enabled: boolean,
+    conversationId?: string | null,
+  ) =>
+    invoke<PluginInfo[]>("plugins_set_enabled", {
+      id,
+      enabled,
+      conversationId: conversationId ?? null,
+    }),
+  openPluginsFolder: (source: string, conversationId?: string | null) =>
+    invoke<string>("plugins_open_folder", {
       source,
       conversationId: conversationId ?? null,
     }),
