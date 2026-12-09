@@ -49,6 +49,7 @@ src-tauri/src/
   gui.rs                  Windows window/mouse/keyboard control and screenshots
   lsp.rs                  stdio LSP client and diagnostics cache
   search.rs               DuckDuckGo, SearXNG, Yandex, Tavily, Brave, Serper
+  sse.rs                  byte-buffered SSE framing and incremental UTF-8 decoding
   patch.rs                multi-file unified-diff patch engine (fuzzy, atomic)
   plan.rs                 per-chat plan/todo list
   sandbox.rs              WSL Ubuntu run_shell sandbox

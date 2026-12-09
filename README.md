@@ -242,6 +242,7 @@ prices and categories are applied automatically. You can also add any model manu
 - **Scrolling**: the chat only follows the stream while you are pinned to the bottom. Scrolling up to read history is no longer interrupted by new tokens; the jump button returns to the live edge.
 - **Model picker**: the model menu opens in a portal above the whole window, so it no longer merges with the preset cards, and clicks reach only the menu. Arrow keys, Home/End, Tab/Enter and Escape work; it opens upwards when there is no room below.
 - **Prompt policy**: global and per-chat settings can drop the built-in mode text, keep the tool list, or use only your own prompt; a separate switch controls whether memory, knowledge base and the compacted summary are included.
+- **Stream decoding**: SSE replies and MCP streams are decoded from a byte buffer instead of one network chunk at a time. A UTF-8 character split between chunks no longer becomes a replacement character in the reply, in saved history, or inside tool arguments such as file paths.
 
 ### Shipped in 0.2.1.6
 

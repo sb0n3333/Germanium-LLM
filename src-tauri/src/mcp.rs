@@ -375,10 +375,11 @@ impl McpClient {
 
         let mut stream = response.bytes_stream();
         let mut buffer = String::new();
+        let mut carry = crate::sse::Utf8Carry::new();
         let mut endpoint: Option<String> = None;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| format!("{label}: SSE read failed: {e}"))?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            buffer.push_str(&carry.push(&chunk));
             while let Some(event) = take_event(&mut buffer) {
                 let (name, data) = parse_sse_event(&event);
                 if name == "endpoint" {
@@ -399,6 +400,7 @@ impl McpClient {
         let reader_pending = pending.clone();
         tokio::spawn(async move {
             let mut buffer = buffer;
+            let mut carry = carry;
             loop {
                 while let Some(event) = take_event(&mut buffer) {
                     let (name, data) = parse_sse_event(&event);
@@ -411,7 +413,7 @@ impl McpClient {
                 }
                 match stream.next().await {
                     Some(Ok(chunk)) => {
-                        buffer.push_str(&String::from_utf8_lossy(&chunk));
+                        buffer.push_str(&carry.push(&chunk));
                     }
                     _ => break,
                 }
@@ -823,9 +825,10 @@ async fn read_http_response(
 
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
+    let mut carry = crate::sse::Utf8Carry::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("{label}: MCP stream failed: {e}"))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        buffer.push_str(&carry.push(&chunk));
         while let Some(event) = take_event(&mut buffer) {
             let (name, data) = parse_sse_event(&event);
             if name != "message" && name != "response" {

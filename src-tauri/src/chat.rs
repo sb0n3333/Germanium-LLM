@@ -3498,7 +3498,7 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
         }
 
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
+        let mut decoder = crate::sse::SseDecoder::new();
         let mut content = String::new();
         let mut thinking = String::new();
         let mut calls: Vec<(String, String, String)> = Vec::new();
@@ -3527,11 +3527,7 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
                 break;
             }
             let chunk = chunk.map_err(|e| e.to_string())?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
-
-            while let Some(index) = buffer.find("\n\n") {
-                let event: String = buffer[..index].to_string();
-                buffer.drain(..index + 2);
+            for event in decoder.push(&chunk)? {
 
                 for line in event.lines() {
                     let line = line.trim();
@@ -3862,7 +3858,7 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
         }
 
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
+        let mut decoder = crate::sse::SseDecoder::new();
         let mut content = String::new();
         let mut thinking = String::new();
         let mut calls: Vec<(String, String, Value)> = Vec::new();
@@ -3886,11 +3882,7 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
                 break;
             }
             let chunk = chunk.map_err(|e| e.to_string())?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
-
-            while let Some(index) = buffer.find("\n\n") {
-                let event: String = buffer[..index].to_string();
-                buffer.drain(..index + 2);
+            for event in decoder.push(&chunk)? {
 
                 for line in event.lines() {
                     let line = line.trim();
@@ -4286,7 +4278,7 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
         }
 
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
+        let mut decoder = crate::sse::SseDecoder::new();
         let mut content = String::new();
         let mut thinking = String::new();
         let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
@@ -4310,10 +4302,7 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
                 break;
             }
             let chunk = chunk.map_err(|e| e.to_string())?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
-            while let Some(index) = buffer.find("\n\n") {
-                let event: String = buffer[..index].to_string();
-                buffer.drain(..index + 2);
+            for event in decoder.push(&chunk)? {
                 for line in event.lines() {
                     let Some(data) = line.trim().strip_prefix("data:") else { continue };
                     let data = data.trim();
@@ -4572,7 +4561,7 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
         }
 
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
+        let mut decoder = crate::sse::SseDecoder::new();
         let mut content = String::new();
         let mut thinking = String::new();
         let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
@@ -4596,12 +4585,7 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
                 break;
             }
             let chunk = chunk.map_err(|e| e.to_string())?;
-            let text = String::from_utf8_lossy(&chunk).replace("\r\n", "\n");
-            buffer.push_str(&text);
-
-            while let Some(idx) = buffer.find("\n\n") {
-                let event: String = buffer[..idx].to_string();
-                buffer.drain(..idx + 2);
+            for event in decoder.push(&chunk)? {
 
                 for line in event.lines() {
                     let line = line.trim();

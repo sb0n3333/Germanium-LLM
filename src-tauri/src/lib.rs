@@ -21,6 +21,7 @@ mod permissions;
 mod plan;
 mod sandbox;
 mod search;
+mod sse;
 mod state;
 mod tasks;
 mod terminal;
