@@ -1279,6 +1279,10 @@ function ToolSwitches({ conv }: { conv: Conversation }) {
   );
 }
 
+function backgroundable(name: string): boolean {
+  return name === "run_shell" || name === "host_run";
+}
+
 function ToolConfirmCard() {
   const { t } = useI18n();
   const tool = useStore((s) => s.pendingTool);
@@ -1313,6 +1317,15 @@ function ToolConfirmCard() {
           <Button size="sm" onClick={() => void confirmTool("deny")}>
             {t("tools.deny")}
           </Button>
+          {backgroundable(tool.name) && (
+            <Button
+              size="sm"
+              variant="subtle"
+              onClick={() => void confirmTool("background")}
+            >
+              {t("tools.background")}
+            </Button>
+          )}
           <Button size="sm" variant="subtle" onClick={() => void confirmTool("session")}>
             {t("tools.alwaysSession")}
           </Button>

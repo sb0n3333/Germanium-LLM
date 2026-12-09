@@ -668,8 +668,10 @@ export const api = {
     }),
   cancelChat: (requestId: string) =>
     invoke<void>("cancel_chat", { requestId }),
-  confirmTool: (callId: string, decision: "allow" | "deny" | "session" | "project") =>
-    invoke<void>("confirm_tool", { callId, decision }),
+  confirmTool: (
+    callId: string,
+    decision: "allow" | "deny" | "session" | "project" | "background",
+  ) => invoke<void>("confirm_tool", { callId, decision }),
 
   listTasks: () => invoke<Task[]>("list_tasks"),
   saveTask: (input: TaskInput) => invoke<Task>("save_task", { input }),

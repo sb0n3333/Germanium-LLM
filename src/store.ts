@@ -469,7 +469,9 @@ type Store = {
   setPhase: (requestId: string, phase: string) => void;
   appendReasoning: (requestId: string, delta: string) => void;
   setPendingTool: (tool: PendingTool | null) => void;
-  confirmPendingTool: (decision: "allow" | "deny" | "session" | "project") => Promise<void>;
+  confirmPendingTool: (
+    decision: "allow" | "deny" | "session" | "project" | "background",
+  ) => Promise<void>;
   finishStream: (requestId: string, message: Message, cancelled: boolean) => void;
   failStream: (requestId: string, error: string) => void;
 

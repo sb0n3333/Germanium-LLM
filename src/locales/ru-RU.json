@@ -401,6 +401,7 @@
   "tools.unsupported": "У этой модели отключены инструменты",
   "tools.requestTitle": "Ассистент хочет вызвать {name}",
   "tools.allow": "Разрешить",
+  "tools.background": "В фон",
   "tools.deny": "Запретить",
   "tools.alwaysSession": "Всегда в этом чате",
   "tools.alwaysProject": "Всегда в этом проекте",

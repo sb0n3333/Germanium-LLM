@@ -15,9 +15,16 @@ pub const KEYRING_SERVICE: &str = "com.sb0n3.germanium";
 pub const APP_VERSION: &str = "0.2.1.9";
 
 /// One in-flight tool approval. The metadata lets `confirm_tool` grant a
-/// durable session/project permission when the user picks вЂњalwaysвЂќ.
+/// durable session/project permission when the user picks "always".
+#[derive(Clone, Copy)]
+pub struct ApprovalReply {
+    pub allowed: bool,
+    /// The user pressed "to background": a shell tool runs detached.
+    pub background: bool,
+}
+
 pub struct PendingApproval {
-    pub tx: tokio::sync::oneshot::Sender<bool>,
+    pub tx: tokio::sync::oneshot::Sender<ApprovalReply>,
     /// Request that asked for approval; used so cancelling one chat does not
     /// deny approvals belonging to another.
     pub request_id: String,

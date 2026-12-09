@@ -401,6 +401,7 @@
   "tools.unsupported": "This model has tools disabled",
   "tools.requestTitle": "Assistant wants to run {name}",
   "tools.allow": "Allow",
+  "tools.background": "To background",
   "tools.deny": "Deny",
   "tools.alwaysSession": "Always in this chat",
   "tools.alwaysProject": "Always in this project",

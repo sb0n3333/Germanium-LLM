@@ -799,14 +799,18 @@ pub fn cancel_chat(state: State<'_, AppState>, request_id: String) {
             .collect();
         for key in keys {
             if let Some(approval) = pending.remove(&key) {
-                let _ = approval.tx.send(false);
+                let _ = approval.tx.send(crate::state::ApprovalReply {
+                    allowed: false,
+                    background: false,
+                });
             }
         }
     }
 }
 
 /// Resolve a pending tool approval. `decision` is one of
-/// `allow | deny | session | project`. Session/project also persist the grant.
+/// `allow | deny | session | project | background`. Background approves a
+/// shell tool and runs it detached.
 #[tauri::command]
 pub fn confirm_tool(state: State<'_, AppState>, call_id: String, decision: String) {
     let approval = match state.pending_tools.lock() {
@@ -816,8 +820,14 @@ pub fn confirm_tool(state: State<'_, AppState>, call_id: String, decision: Strin
     let Some(approval) = approval else {
         return;
     };
-    let parsed = crate::permissions::Decision::parse(&decision)
-        .unwrap_or(crate::permissions::Decision::Deny);
+    let background = decision.eq_ignore_ascii_case("background")
+        || decision.eq_ignore_ascii_case("bg");
+    let parsed = if background {
+        crate::permissions::Decision::Allow
+    } else {
+        crate::permissions::Decision::parse(&decision)
+            .unwrap_or(crate::permissions::Decision::Deny)
+    };
     if matches!(
         parsed,
         crate::permissions::Decision::Session | crate::permissions::Decision::Project
@@ -833,7 +843,10 @@ pub fn confirm_tool(state: State<'_, AppState>, call_id: String, decision: Strin
         }
     }
     let allowed = !matches!(parsed, crate::permissions::Decision::Deny);
-    let _ = approval.tx.send(allowed);
+    let _ = approval.tx.send(crate::state::ApprovalReply {
+        allowed,
+        background,
+    });
 }
 
 #[cfg(test)]
@@ -2229,7 +2242,7 @@ impl StreamJob {
         );
     }
 
-    async fn approve_tool(&self, call_id: &str, name: &str, arguments: &str) -> bool {
+    async fn approve_tool(&self, call_id: &str, name: &str, arguments: &str) -> (bool, bool) {
         let dangerous = matches!(
             name,
             "run_shell"
@@ -2256,7 +2269,7 @@ impl StreamJob {
                 &self.conversation_id,
                 name,
             ) {
-                return true;
+                return (true, false);
             }
         }
 
@@ -2267,7 +2280,7 @@ impl StreamJob {
         };
 
         if !needs_ask {
-            return true;
+            return (true, false);
         }
 
         let (tx, mut rx) = oneshot::channel();
@@ -2283,7 +2296,7 @@ impl StreamJob {
                     },
                 );
             }
-            Err(_) => return false,
+            Err(_) => return (false, false),
         }
 
         let _ = self.app.emit(
@@ -2302,21 +2315,21 @@ impl StreamJob {
                 if let Ok(mut map) = self.pending_tools.lock() {
                     map.remove(call_id);
                 }
-                return false;
+                return (false, false);
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 if let Ok(mut map) = self.pending_tools.lock() {
                     map.remove(call_id);
                 }
-                return false;
+                return (false, false);
             }
             tokio::select! {
                 result = &mut rx => {
                     if let Ok(mut map) = self.pending_tools.lock() {
                         map.remove(call_id);
                     }
-                    return matches!(result, Ok(true));
+                    return match result { Ok(reply) => (reply.allowed, reply.background), Err(_) => (false, false) };
                 }
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
             }
@@ -2703,6 +2716,18 @@ impl StreamJob {
             Ok(Err(error)) => Err(error.to_string()),
             Err(_) => Err("the provider did not respond within 120 s".to_string()),
         }
+    }
+
+    /// The user may send a shell call to the background at approval time.
+    fn apply_background(name: &str, args: &mut Value) -> bool {
+        if !matches!(name, "run_shell" | "host_run") {
+            return false;
+        }
+        if let Some(object) = args.as_object_mut() {
+            object.insert("background".to_string(), json!(true));
+            return true;
+        }
+        false
     }
 
     async fn run_tool(&self, call_id: &str, name: &str, args: &Value) -> String {
@@ -4252,9 +4277,12 @@ async fn run_anthropic(job: &StreamJob) -> Result<(), String> {
 
         let mut result_blocks = Vec::new();
         for (id, name, args) in &calls {
-            let arguments = serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!({}));
+            let mut arguments = serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!({}));
             let started = Instant::now();
-            let allowed = job.approve_tool(id, name, args).await;
+            let (allowed, background) = job.approve_tool(id, name, args).await;
+            if allowed && background {
+                StreamJob::apply_background(name, &mut arguments);
+            }
             let output = if allowed {
                 job.run_tool(id, name, &arguments).await
             } else {
@@ -4547,16 +4575,20 @@ async fn run_gemini(job: &StreamJob) -> Result<(), String> {
         let mut response_parts = Vec::new();
         for (id, name, args) in &calls {
             let started = Instant::now();
-            let allowed = job.approve_tool(id, name, &args.to_string()).await;
+            let (allowed, background) = job.approve_tool(id, name, &args.to_string()).await;
+            let mut args = args.clone();
+            if allowed && background {
+                StreamJob::apply_background(name, &mut args);
+            }
             let output = if allowed {
-                job.run_tool(id, name, args).await
+                job.run_tool(id, name, &args).await
             } else {
                 "Tool call denied by user.".to_string()
             };
             job.emit_tool_result(
                 id,
                 name,
-                args,
+                &args,
                 &output,
                 !allowed,
                 started.elapsed().as_millis() as i64,
@@ -4979,7 +5011,11 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             }
             let arguments: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
             let started = Instant::now();
-            let allowed = job.approve_tool(id, name, args).await;
+            let (allowed, background) = job.approve_tool(id, name, args).await;
+            let mut arguments = arguments;
+            if allowed && background {
+                StreamJob::apply_background(name, &mut arguments);
+            }
             let mut step = MessageStep {
                 kind: "tool".to_string(),
                 name: name.clone(),
@@ -5311,12 +5347,15 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
         }));
 
         for (call_id, tc) in &resolved {
-            let args: Value =
+            let mut args: Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
             let started = Instant::now();
-            let allowed = job
+            let (allowed, background) = job
                 .approve_tool(call_id, &tc.name, &tc.arguments)
                 .await;
+            if allowed && background {
+                StreamJob::apply_background(&tc.name, &mut args);
+            }
             let output = if allowed {
                 job.run_tool(call_id, &tc.name, &args).await
             } else {
