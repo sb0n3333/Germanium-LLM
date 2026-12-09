@@ -180,7 +180,6 @@ prices and categories are applied automatically. You can also add any model manu
 | **0.1.16** | Tabbed right dock, embedded Edge WebView2 browser, dock terminal, quick-action shortcuts |
 | **0.2.0** | Windows GUI control with approvals; 0.2.0 checklist closed |
 | **0.2.1** | Agent Workspace: Files/Checkpoints/Git/Plan/Problems tabs, patch engine, LSP, ConPTY terminal, UI refinements, tool execution modes, Aero glass, tray, folder drag & drop |
-| **0.2.2** | Android build (universal APK/AAB), Android SDK 25+ — planned |
 
 ### Shipped in 0.1.12 - 0.1.15
 
@@ -283,7 +282,7 @@ prices and categories are applied automatically. You can also add any model manu
 - **MCP**: ids are matched as numbers or strings, server-to-client requests no longer hijack pending calls, batch responses and `nextCursor` pagination work, binary content is summarised instead of inlined, the SSE stream is no longer killed by a request timeout, and MCP tools always require approval in "dangerous only" mode.
 - **Scheduled tasks**: a schedule that cannot compute a next run is rejected instead of firing every 30 seconds, overlapping runs are skipped, and the DST gap no longer produces an invalid time.
 - **Documents and knowledge**: XLSX is checked for zip bombs like the other formats, and knowledge indexing is transactional.
-- **UI fixes**: chat settings no longer edit the wrong conversation, queued messages are drained after errors, stale message reloads cannot overwrite a fresh reply, the embedded browser respects the UI scale, the Problems tab reads the real LSP state, PTY sessions close with their tab, and verification shows a "Running verification�" phase.
+- **UI fixes**: chat settings no longer edit the wrong conversation, queued messages are drained after errors, stale message reloads cannot overwrite a fresh reply, the embedded browser respects the UI scale, the Problems tab reads the real LSP state, PTY sessions close with their tab, and verification shows a "Running verificatio…" phase.
 - **Step limit**: raised from 12 to 40 and configurable through `tools.maxSteps`.
 
 ### Shipped in 0.2.1.4
@@ -303,5 +302,5 @@ prices and categories are applied automatically. You can also add any model manu
 
 GitHub: https://github.com/sb0n3333/Germanium-LLM/releases
 
-Installers are NSIS builds in `src-tauri/target/release/bundle/nsis/`; GitHub releases also provide source archives for each tag. Android is planned for 0.2.2 and is not part of 0.2.1.
+Installers are NSIS builds in `src-tauri/target/release/bundle/nsis/`; GitHub releases also provide source archives for each tag.
 

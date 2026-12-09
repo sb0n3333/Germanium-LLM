@@ -233,8 +233,7 @@ Tool execution modes in `tools.rs`:
 
 | Version | Scope |
 |---------|-------|
-| **0.2.1** | Agent Workspace + UI refinements, LSP, tool modes, Aero glass, tray, folder drag & drop, permissions, watcher (shipped through 0.2.1.7) |
-| **0.2.2** | Android build (universal APK/AAB), Android SDK 25+ (planned) |
+| **0.2.1** | Agent Workspace + UI refinements, LSP, tool modes, Aero glass, tray, folder drag & drop, permissions, watcher (shipped through 0.2.1.9) |
 
 ### Still experimental in 0.2.1.7
 
