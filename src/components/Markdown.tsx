@@ -1,8 +1,15 @@
+import { memo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
-export function Markdown({ content }: { content: string }) {
+// Memoized: history messages keep the same text, so re-parsing the whole
+// conversation on every streaming token was pure waste.
+export const Markdown = memo(function Markdown({
+  content,
+}: {
+  content: string;
+}) {
   return (
     <div className="md text-[14px] leading-[1.65]">
       <ReactMarkdown
@@ -27,4 +34,4 @@ export function Markdown({ content }: { content: string }) {
       </ReactMarkdown>
     </div>
   );
-}
+});

@@ -96,6 +96,121 @@ pub const EVT_DONE: &str = "chat://done";
 pub const EVT_ERROR: &str = "chat://error";
 /// A non-tool phase the user should see (verification, compaction).
 pub const EVT_PHASE: &str = "chat://phase";
+/// A background tool run finished (or failed).
+pub const EVT_BACKGROUND: &str = "chat://background";
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundPayload {
+    pub conversation_id: String,
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub output: String,
+    pub command: String,
+    pub started_at: i64,
+}
+
+struct BackgroundJob {
+    conversation_id: String,
+    name: String,
+    command: String,
+    status: String,
+    output: String,
+    consumed: bool,
+}
+
+fn background_jobs() -> &'static Mutex<HashMap<String, BackgroundJob>> {
+    static JOBS: OnceLock<Mutex<HashMap<String, BackgroundJob>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Detach a long-running tool call. The model gets an id back immediately and
+/// can poll it with `background_status`; the output is injected into the next
+/// request as well, so a finished job is never lost.
+fn spawn_background(
+    app: AppHandle,
+    conversation_id: String,
+    name: &str,
+    command: String,
+    task: impl std::future::Future<Output = Result<String, String>> + Send + 'static,
+) -> String {
+    let id = format!("bg-{}", uuid::Uuid::new_v4().simple());
+    let started_at = db::now();
+    if let Ok(mut map) = background_jobs().lock() {
+        map.insert(
+            id.clone(),
+            BackgroundJob {
+                conversation_id: conversation_id.clone(),
+                name: name.to_string(),
+                command: command.clone(),
+                status: "running".to_string(),
+                output: String::new(),
+                consumed: false,
+            },
+        );
+    }
+    let _ = app.emit(
+        EVT_BACKGROUND,
+        BackgroundPayload {
+            conversation_id: conversation_id.clone(),
+            id: id.clone(),
+            name: name.to_string(),
+            status: "running".to_string(),
+            output: String::new(),
+            command: command.clone(),
+            started_at,
+        },
+    );
+    let job_id = id.clone();
+    let job_name = name.to_string();
+    tokio::spawn(async move {
+        let (status, output) = match task.await {
+            Ok(text) => ("done".to_string(), text),
+            Err(error) => ("failed".to_string(), error),
+        };
+        if let Ok(mut map) = background_jobs().lock() {
+            if let Some(job) = map.get_mut(&job_id) {
+                job.status = status.clone();
+                job.output = output.clone();
+            }
+        }
+        let _ = app.emit(
+            EVT_BACKGROUND,
+            BackgroundPayload {
+                conversation_id,
+                id: job_id,
+                name: job_name,
+                status,
+                output: output.chars().take(600).collect(),
+                command,
+                started_at,
+            },
+        );
+    });
+    id
+}
+
+/// Finished jobs for this conversation, marked as delivered.
+fn take_finished_background(conversation_id: &str) -> Vec<(String, String, String, String)> {
+    let Ok(mut map) = background_jobs().lock() else {
+        return Vec::new();
+    };
+    let mut taken = Vec::new();
+    for job in map.values_mut() {
+        if job.conversation_id != conversation_id || job.consumed || job.status == "running" {
+            continue;
+        }
+        job.consumed = true;
+        taken.push((
+            job.name.clone(),
+            job.status.clone(),
+            job.command.clone(),
+            job.output.clone(),
+        ));
+    }
+    taken
+}
 
 /// Default cap on agent iterations per request. Overridable via the
 /// `tools.maxSteps` setting.
@@ -546,6 +661,18 @@ pub async fn send_chat(
 
     let app_guard = app.clone();
     let request_guard = request_id.clone();
+    let finished_background = take_finished_background(&conversation_id);
+    if !finished_background.is_empty() {
+        let mut text = String::from(
+            "Background tasks that you started earlier have finished. Use their output as needed.\n",
+        );
+        for (name, status, command, output) in finished_background {
+            let trimmed: String = output.chars().take(4000).collect();
+            text.push_str(&format!("\n### {name} ({status}): {command}\n{trimmed}\n"));
+        }
+        messages.push(json!({ "role": "user", "content": text }));
+    }
+
     let job = StreamJob {
         app,
         client: state.client.clone(),
@@ -769,7 +896,8 @@ fn capabilities_section(
         Some(config) => text.push_str(&format!(
             "- Linux workspace: AVAILABLE through the `run_shell` tool. Commands run in WSL distribution \
              `{}` inside `{}` (WSL path `{}`). Use it to read and write files, run code and tests. Output \
-             is truncated.\n",
+             is truncated. Pass `background: true` for long commands and collect the result with \
+             `background_status`.\n",
             config.distro,
             config.workspace,
             sandbox::to_wsl_path(&config.workspace)
@@ -790,7 +918,8 @@ fn capabilities_section(
             text.push_str(
                 "- Windows host commands: AVAILABLE through `host_run`. It executes PowerShell on the \
                  Windows host. Use it for code, builds and tests that need the real host instead of WSL. \
-                 Commands run inside an allow-listed folder.\n",
+                 Commands run inside an allow-listed folder. Pass `background: true` for anything that may \
+                 take more than about ten seconds, then collect the result with `background_status`.\n",
             );
         }
         None => text.push_str(
@@ -1040,18 +1169,46 @@ fn tool_definitions(job: &StreamJob) -> Value {
         }));
     }
 
+    if job.host.is_some() || job.sandbox.is_some() {
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "background_status",
+                "description": "Check a detached run started with background: true. Returns its output when finished, or reports that it is still running after waiting up to wait_seconds.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "Id returned when the command was started"
+                        },
+                        "wait_seconds": {
+                            "type": "integer",
+                            "description": "How long to wait for completion, 0-300 (default 0)"
+                        }
+                    },
+                    "required": ["id"]
+                }
+            }
+        }));
+    }
+
     if job.sandbox.is_some() {
         definitions.push(json!({
             "type": "function",
             "function": {
                 "name": "run_shell",
-                "description": "Run a shell command inside the configured Linux workspace (WSL/Ubuntu). Use it to inspect and modify files, run builds, tests and scripts. The working directory defaults to the workspace root.",
+                "description": "Run a shell command inside the configured Linux workspace (WSL/Ubuntu). Use it to inspect and modify files, run builds, tests and scripts. The working directory defaults to the workspace root. Set background when the command is expected to run for more than about ten seconds; the call then returns an id immediately and you collect the output with background_status.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "command": {
                             "type": "string",
                             "description": "Bash command to execute"
+                        },
+                        "background": {
+                            "type": "boolean",
+                            "description": "Run detached and return an id instead of waiting"
                         },
                         "workdir": {
                             "type": "string",
@@ -1063,6 +1220,7 @@ fn tool_definitions(job: &StreamJob) -> Value {
             }
         }));
     }
+
 
     if job.host.is_some() {
         definitions.push(json!({
@@ -1156,13 +1314,17 @@ fn tool_definitions(job: &StreamJob) -> Value {
             "type": "function",
             "function": {
                 "name": "host_run",
-                "description": "Run a PowerShell command on the Windows host inside an allow-listed folder. Use it to build, test or run code that requires the real Windows environment. Output is truncated.",
+                "description": "Run a PowerShell command on the Windows host inside an allow-listed folder. Use it to build, test or run code that requires the real Windows environment. Output is truncated. Set background when the command is expected to run for more than about ten seconds; the call then returns an id immediately and you collect the output with background_status.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "command": {
                             "type": "string",
                             "description": "PowerShell command to execute"
+                        },
+                        "background": {
+                            "type": "boolean",
+                            "description": "Run detached and return an id instead of waiting"
                         },
                         "workdir": {
                             "type": "string",
@@ -2451,10 +2613,30 @@ impl StreamJob {
                 }
                 let workdir = args["workdir"].as_str();
                 match self.sandbox.as_ref() {
-                    Some(config) => match sandbox::run_shell(config, command, workdir).await {
-                        Ok(output) => output,
-                        Err(e) => format!("run_shell failed: {e}"),
-                    },
+                    Some(config) => {
+                        if args["background"].as_bool().unwrap_or(false) {
+                            let config = config.clone();
+                            let command = command.to_string();
+                            let workdir = workdir.map(str::to_string);
+                            let id = spawn_background(
+                                self.app.clone(),
+                                self.conversation_id.clone(),
+                                "run_shell",
+                                command.clone(),
+                                async move {
+                                    sandbox::run_shell(&config, &command, workdir.as_deref())
+                                        .await
+                                },
+                            );
+                            return format!(
+                                "run_shell started in the background as {id}. Continue with other work, then call background_status with wait_seconds to collect the output. The output is also added to the conversation when it finishes."
+                            );
+                        }
+                        match sandbox::run_shell(config, command, workdir).await {
+                            Ok(output) => output,
+                            Err(e) => format!("run_shell failed: {e}"),
+                        }
+                    }
                     None => "run_shell: the Linux sandbox is not configured".to_string(),
                 }
             }
@@ -2544,11 +2726,59 @@ impl StreamJob {
                 }
                 let workdir = args["workdir"].as_str();
                 match self.host.as_ref() {
-                    Some(cfg) => match host::run(cfg, command, workdir).await {
-                        Ok(output) => output,
-                        Err(e) => format!("host_run failed: {e}"),
-                    },
+                    Some(cfg) => {
+                        if args["background"].as_bool().unwrap_or(false) {
+                            let cfg = cfg.clone();
+                            let command = command.to_string();
+                            let workdir = workdir.map(str::to_string);
+                            let id = spawn_background(
+                                self.app.clone(),
+                                self.conversation_id.clone(),
+                                "host_run",
+                                command.clone(),
+                                async move {
+                                    host::run(&cfg, &command, workdir.as_deref()).await
+                                },
+                            );
+                            return format!(
+                                "host_run started in the background as {id}. Continue with other work, then call background_status with wait_seconds to collect the output. The output is also added to the conversation when it finishes."
+                            );
+                        }
+                        match host::run(cfg, command, workdir).await {
+                            Ok(output) => output,
+                            Err(e) => format!("host_run failed: {e}"),
+                        }
+                    }
                     None => "host commands are not configured".to_string(),
+                }
+            }
+            "background_status" => {
+                let id = args["id"].as_str().unwrap_or("").trim().to_string();
+                if id.is_empty() {
+                    return "background_status: id is required".to_string();
+                }
+                let wait = args["wait_seconds"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .min(300);
+                let deadline = Instant::now() + Duration::from_secs(wait);
+                loop {
+                    let snapshot = background_jobs().lock().ok().and_then(|map| {
+                        map.get(&id)
+                            .map(|job| (job.status.clone(), job.output.clone()))
+                    });
+                    match snapshot {
+                        None => return format!("background_status: no job with id {id}"),
+                        Some((status, output)) => {
+                            if status != "running" {
+                                return format!("{id} {status}:\n{output}");
+                            }
+                            if Instant::now() >= deadline {
+                                return format!("{id} is still running");
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
             "gui_list_windows" => {

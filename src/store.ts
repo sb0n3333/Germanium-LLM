@@ -158,6 +158,16 @@ export const THEME_PRESETS: Record<"dark" | "light" | "milk", ThemeColors> = {
 
 export const DEFAULT_CUSTOM_THEME: ThemeColors = { ...THEME_PRESETS.milk };
 
+export type BackgroundJobInfo = {
+  id: string;
+  conversationId: string;
+  name: string;
+  status: string;
+  output: string;
+  command: string;
+  startedAt: number;
+};
+
 type Streaming = {
   requestId: string;
   conversationId: string;
@@ -267,6 +277,7 @@ type Store = {
   activeId: string | null;
   messages: Message[];
   streaming: Streaming | null;
+  backgroundJobs: BackgroundJobInfo[];
   pendingTool: PendingTool | null;
   queue: QueuedMessage[];
   showRightPanel: boolean;
@@ -428,6 +439,9 @@ type Store = {
   ) => Promise<void>;
   syncModelContext: (providerId: string) => Promise<number>;
   dismissNotice: () => void;
+  setNotice: (text: string) => void;
+  upsertBackgroundJob: (job: BackgroundJobInfo) => void;
+  clearBackgroundJob: (id: string) => void;
   rememberFact: (content: string) => Promise<void>;
   sendMessage: (content: string, attachments?: Attachment[]) => Promise<void>;
   sendEditedMessage: (
@@ -711,6 +725,7 @@ export const useStore = create<Store>((set, get) => ({
   usdRubRate: null,
   compacting: false,
   notice: null,
+  backgroundJobs: [],
   error: null,
   globalPrompt: "",
   editingId: null,
@@ -1642,6 +1657,16 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   dismissNotice: () => set({ notice: null }),
+  setNotice: (text) => set({ notice: text }),
+  upsertBackgroundJob: (job) =>
+    set((state) => {
+      const rest = state.backgroundJobs.filter((item) => item.id !== job.id);
+      return { backgroundJobs: [...rest, job] };
+    }),
+  clearBackgroundJob: (id) =>
+    set((state) => ({
+      backgroundJobs: state.backgroundJobs.filter((item) => item.id !== id),
+    })),
 
   rememberFact: async (content) => {
     const trimmed = content.trim();

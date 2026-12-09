@@ -94,6 +94,15 @@ type PhasePayload = { requestId: string; phase: string };
 
 type ErrorPayload = { requestId: string; error: string };
 type ReasoningPayload = { requestId: string; delta: string };
+type BackgroundPayload = {
+  conversationId: string;
+  id: string;
+  name: string;
+  status: string;
+  output: string;
+  command: string;
+  startedAt: number;
+};
 type ToolRequestPayload = {
   requestId: string;
   callId: string;
@@ -504,6 +513,20 @@ export default function App() {
               .getState()
               .failStream(e.payload.requestId, e.payload.error),
           ),
+        () =>
+          listen<BackgroundPayload>("chat://background", (e) => {
+            const store = useStore.getState();
+            store.upsertBackgroundJob(e.payload);
+            if (e.payload.status !== "running") {
+              const done = e.payload.status === "done";
+              const preview = e.payload.output.trim().split("\n")[0] ?? "";
+              store.setNotice(
+                `${e.payload.name}: ${done ? "готово" : e.payload.status}${
+                  preview ? ` — ${preview.slice(0, 120)}` : ""
+                }`,
+              );
+            }
+          }),
       ];
 
       for (const register of handlers) {

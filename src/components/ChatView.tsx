@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   BookOpen,
@@ -150,6 +150,90 @@ export function ChatView() {
   const [showJump, setShowJump] = useState(false);
 
   const isStreamingHere = streaming?.conversationId === active?.id;
+  const backgroundJobs = useStore((s) => s.backgroundJobs);
+  const clearBackgroundJob = useStore((s) => s.clearBackgroundJob);
+  const chatBackground = backgroundJobs.filter(
+    (job) => job.conversationId === active?.id,
+  );
+  const runningBackground = chatBackground.filter(
+    (job) => job.status === "running",
+  );
+  const finishedBackground = chatBackground.filter(
+    (job) => job.status !== "running",
+  );
+
+  // Lazy window over the history: only a slice is mounted, so a long chat does
+  // not pay for every bubble on each render. Scrolling up grows the window,
+  // scrolling far down releases the older part again.
+  const WINDOW_PAGE = 40;
+  const WINDOW_SPAN = 120;
+  const MESSAGE_ESTIMATE = 120;
+  const [windowRange, setWindowRange] = useState({ start: 0, end: 0 });
+  const expandUpRef = useRef(false);
+  const prevHeightRef = useRef(0);
+
+  const windowStart = Math.min(windowRange.start, messages.length);
+  const windowEnd = Math.max(
+    windowStart,
+    Math.min(windowRange.end || messages.length, messages.length),
+  );
+  const windowMessages = messages.slice(windowStart, windowEnd);
+
+  useEffect(() => {
+    setWindowRange({
+      start: Math.max(0, messages.length - WINDOW_PAGE),
+      end: messages.length,
+    });
+  }, [active?.id]);
+
+  useEffect(() => {
+    setWindowRange((range) => {
+      if (messages.length === 0) return { start: 0, end: 0 };
+      if (range.end === 0) return range;
+      if (stickRef.current && messages.length > range.end) {
+        return { ...range, end: messages.length };
+      }
+      return range;
+    });
+  }, [messages.length]);
+
+  // Compensate the scroll position when older messages mount above the
+  // viewport, otherwise the text jumps under the cursor.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (expandUpRef.current) {
+      expandUpRef.current = false;
+      el.scrollTop += el.scrollHeight - prevHeightRef.current;
+    }
+    prevHeightRef.current = el.scrollHeight;
+  });
+
+  const loadOlder = () => {
+    const el = scrollRef.current;
+    setWindowRange((range) => {
+      if (range.start <= 0) return range;
+      if (el) prevHeightRef.current = el.scrollHeight;
+      expandUpRef.current = true;
+      return { ...range, start: Math.max(0, range.start - WINDOW_PAGE) };
+    });
+  };
+
+  const extendNewer = () => {
+    setWindowRange((range) =>
+      range.end >= messages.length
+        ? range
+        : { ...range, end: Math.min(messages.length, range.end + WINDOW_PAGE) },
+    );
+  };
+
+  const trimNewer = () => {
+    setWindowRange((range) =>
+      range.end - range.start <= WINDOW_SPAN
+        ? range
+        : { ...range, end: range.start + WINDOW_SPAN },
+    );
+  };
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -174,6 +258,18 @@ export function ChatView() {
 
   useEffect(() => {
     if (!pendingMessageId) return;
+    // Make sure the target is mounted: the lazy window may have released it.
+    const index = messages.findIndex((m) => m.id === pendingMessageId);
+    if (index >= 0) {
+      setWindowRange((range) =>
+        index >= range.start && index < range.end
+          ? range
+          : {
+              start: Math.max(0, index - 20),
+              end: Math.min(messages.length, index + 20),
+            },
+      );
+    }
     const timer = window.setTimeout(() => {
       const el = document.getElementById(`msg-${pendingMessageId}`);
       if (el) {
@@ -182,9 +278,9 @@ export function ChatView() {
         window.setTimeout(() => el.classList.remove("msg-flash"), 1800);
       }
       clearPendingMessage();
-    }, 40);
+    }, 60);
     return () => window.clearTimeout(timer);
-  }, [pendingMessageId, messages.length, clearPendingMessage]);
+  }, [pendingMessageId, messages, clearPendingMessage]);
 
   if (!active) {
     return (
@@ -350,6 +446,9 @@ export function ChatView() {
           const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
           stickRef.current = distance < 120;
           setShowJump(distance > 240);
+          if (el.scrollTop < 600) loadOlder();
+          else if (distance > el.clientHeight * 2) trimNewer();
+          else if (distance < 600) extendNewer();
         }}
         className="relative flex-1 overflow-y-auto"
       >
@@ -357,7 +456,14 @@ export function ChatView() {
           key={active.id}
           className="view-in mx-auto flex max-w-3xl flex-col gap-6 px-5 py-6"
         >
-          {messages.map((m, i) => {
+          {windowStart > 0 && (
+            <div
+              aria-hidden
+              style={{ height: windowStart * MESSAGE_ESTIMATE }}
+            />
+          )}
+          {windowMessages.map((m, offset) => {
+            const i = windowStart + offset;
             const boundary = active.summaryUpto ?? 0;
             const next = messages[i + 1];
             const showDivider =
@@ -371,7 +477,7 @@ export function ChatView() {
                   data-message-id={m.id}
                   data-context-message={m.id}
                   data-context-role={m.role}
-                  className="scroll-mt-6 rounded-xl"
+                  className="scroll-mt-6 rounded-xl [content-visibility:auto] [contain-intrinsic-size:auto_200px]"
                   onContextMenu={(event) => {
                     // Keep the native menu away; App builds the themed one.
                     event.preventDefault();
@@ -388,6 +494,15 @@ export function ChatView() {
               </Fragment>
             );
           })}
+
+          {windowEnd < messages.length && (
+            <div
+              aria-hidden
+              style={{
+                height: (messages.length - windowEnd) * MESSAGE_ESTIMATE,
+              }}
+            />
+          )}
 
           {messages.length === 0 && !isStreamingHere && assistants.length > 0 && (
             <div className="space-y-2.5">
@@ -440,6 +555,34 @@ export function ChatView() {
               phase={streaming?.phase ?? null}
             />
           )}
+
+          {runningBackground.length > 0 && (
+            <div className="flex w-fit items-center gap-2 self-start rounded-xl bg-[var(--bg-elev-2)] px-3 py-1.5 text-[12px] text-[var(--text-muted)]">
+              <span className="text-[11px] opacity-60">▦</span>
+              {t("background.running", { count: runningBackground.length })}
+            </div>
+          )}
+
+          {finishedBackground.map((job) => (
+            <div
+              key={job.id}
+              className="flex w-fit max-w-full items-baseline gap-1.5 text-[12px]"
+            >
+              <span className="shrink-0 font-medium text-[var(--accent)]">
+                {t("background.done")}
+              </span>
+              <span className="truncate text-[var(--text-faint)]">
+                · {job.command}
+              </span>
+              <button
+                onClick={() => clearBackgroundJob(job.id)}
+                className="ml-1 shrink-0 text-[var(--text-faint)] hover:text-[var(--text)]"
+                title={t("common.delete")}
+              >
+                ×
+              </button>
+            </div>
+          ))}
         </div>
 
         {showJump && (
@@ -1346,6 +1489,61 @@ function Timeline({ items, live }: { items: TimelineItem[]; live: boolean }) {
   );
 }
 
+/// Text items stay inline; every run of tool/thought items between them becomes
+/// one collapsible line, so a long agent turn does not bury the answer.
+type TimelineGroup =
+  | { kind: "text"; item: Extract<TimelineItem, { kind: "text" }> }
+  | { kind: "steps"; items: TimelineItem[] };
+
+function groupTimeline(items: TimelineItem[]): TimelineGroup[] {
+  const groups: TimelineGroup[] = [];
+  for (const item of items) {
+    if (item.kind === "text") {
+      groups.push({ kind: "text", item });
+      continue;
+    }
+    const last = groups[groups.length - 1];
+    if (last && last.kind === "steps") {
+      last.items.push(item);
+    } else {
+      groups.push({ kind: "steps", items: [item] });
+    }
+  }
+  return groups;
+}
+
+function TimelineGroup({
+  items,
+  live,
+}: {
+  items: TimelineItem[];
+  live: boolean;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const tools = items.filter((item) => item.kind === "tool").length;
+  const thoughts = items.filter((item) => item.kind === "reasoning").length;
+  if (live) {
+    return <Timeline items={items} live />;
+  }
+  return (
+    <div>
+      <button
+        onClick={() => setOpen((value) => !value)}
+        className="flex w-fit items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-elev)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text)]"
+      >
+        <span className="text-[10px]">{open ? "▾" : "▸"}</span>
+        {t("steps.collapsed", { tools, thoughts })}
+      </button>
+      {open && (
+        <div className="mt-1.5">
+          <Timeline items={items} live={false} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 /// Older messages stored one reasoning blob plus tool steps. Rebuild the same
 /// vertical shape so saved replies look identical to live ones.
 function messageTimeline(
@@ -1385,7 +1583,7 @@ function messageTimeline(
   return items;
 }
 
-function Bubble({
+function BubbleInner({
   message,
   role,
   content,
@@ -1412,7 +1610,7 @@ function Bubble({
 }) {
   const { t } = useI18n();
   const profile = useStore((s) => s.profile);
-  const activeStream = useStore((s) => s.streaming);
+  const activeStream = useStore((s) => s.streaming != null);
   const editingId = useStore((s) => s.editingId);
   const draft = useStore((s) =>
     message ? s.editDrafts[message.id] : undefined,
@@ -1438,11 +1636,15 @@ function Bubble({
   const actualReasoningMs =
     reasoningMs !== undefined ? reasoningMs : message?.reasoningMs ?? null;
 
-  const timelineItems =
-    streaming && timeline && timeline.length > 0
-      ? timeline
-      : messageTimeline(actualSteps, actualThinking, actualReasoningMs);
+  const timelineItems = useMemo(
+    () =>
+      streaming && timeline && timeline.length > 0
+        ? timeline
+        : messageTimeline(actualSteps, actualThinking, actualReasoningMs),
+    [streaming, timeline, actualSteps, actualThinking, actualReasoningMs],
+  );
   const timelineHasText = timelineItems.some((item) => item.kind === "text");
+  const timelineGroups = groupTimeline(timelineItems);
 
   const isUser = actualRole === "user";
 
@@ -1626,7 +1828,21 @@ function Bubble({
         )}
 
         {!isUser && timelineItems.length > 0 && (
-          <Timeline items={timelineItems} live={streaming} />
+          <div className="mb-1 flex flex-col gap-1.5">
+            {timelineGroups.map((group, index) =>
+              group.kind === "text" ? (
+                <div key={index} className="text-[14px] leading-[1.6]">
+                  <Markdown content={group.item.text} />
+                </div>
+              ) : (
+                <TimelineGroup
+                  key={index}
+                  items={group.items}
+                  live={streaming && index === timelineGroups.length - 1}
+                />
+              ),
+            )}
+          </div>
         )}
 
         {isEditing ? (
@@ -1821,6 +2037,8 @@ function Bubble({
     </div>
   );
 }
+
+const Bubble = memo(BubbleInner);
 
 function TypingDots() {
   return (
