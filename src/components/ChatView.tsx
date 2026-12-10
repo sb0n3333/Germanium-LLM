@@ -2344,15 +2344,45 @@ function Composer({
 }) {
   const { t } = useI18n();
   const promptTemplates = useStore((s) => s.promptTemplates);
+  const models = useStore((s) => s.models);
   const [value, setValue] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [dragging, setDragging] = useState(false);
+  const inputModalities = (() => {
+    const model = models.find(
+      (m) => m.providerId === conv.providerId && m.modelId === conv.model,
+    );
+    return model?.inputModalities
+      ? model.inputModalities
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : [];
+  })();
+  // Flag attachments the selected model cannot take, so a missing file is
+  // visible before sending instead of the model inventing its contents.
+  const annotate = (items: Attachment[]): Attachment[] =>
+    items.map((item) => {
+      if (item.error || item.kind === "text" || inputModalities.length === 0) {
+        return item;
+      }
+      if (inputModalities.includes(item.kind as string)) return item;
+      const key =
+        item.kind === "video"
+          ? "chat.videoUnsupported"
+          : item.kind === "audio"
+            ? "chat.audioUnsupported"
+            : "chat.imageUnsupported";
+      return { ...item, error: t(key) };
+    });
+  const annotateRef = useRef(annotate);
+  annotateRef.current = annotate;
   const [selected, setSelected] = useState(0);
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const addFiles = async (files: ArrayLike<File>) => {
-    const next = await readAttachments(files);
+    const next = annotateRef.current(await readAttachments(files));
     if (next.length > 0) {
       setAttachments((previous) => [...previous, ...next]);
     }
@@ -2451,8 +2481,9 @@ function Composer({
       event.preventDefault();
       setDragging(false);
       void readAttachments(event.dataTransfer.files).then((next) => {
-        if (next.length > 0) {
-          setAttachments((previous) => [...previous, ...next]);
+        const items = annotateRef.current(next);
+        if (items.length > 0) {
+          setAttachments((previous) => [...previous, ...items]);
         }
       });
     };

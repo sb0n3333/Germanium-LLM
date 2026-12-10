@@ -1193,6 +1193,9 @@ fn capabilities_section(
 
     text.push_str(
         "- Text attachments are appended to the user message.\n\
+         - Attachments are only delivered when the selected model accepts that input type. If the prompt \
+         says an attachment was NOT delivered, the file never reached you: tell the user plainly that you \
+         cannot see, hear or watch it, and never describe its contents or guess at frames.\n\
          - You have no access beyond the tools listed above: no unrestricted network access, no file access \
          outside the listed folders, and no GUI control unless the GUI tools are listed.\n\
          - When the user asks what you can do, answer from this list instead of guessing.\n",
@@ -1291,6 +1294,7 @@ fn build_user_content(
     }
 
     let mut parts: Vec<Value> = Vec::new();
+    let mut video_delivered = false;
 
     if !images.is_empty() {
         if allows("image") {
@@ -1302,7 +1306,8 @@ fn build_user_content(
             }
         } else {
             text_part.push_str(&format!(
-                "\n\n[{} image attachment(s) omitted: this model does not accept image input]",
+                "\n\n[IMPORTANT: {} image attachment(s) were NOT delivered to you. You cannot see \
+                 them. Say so if asked and never describe their contents.]",
                 images.len()
             ));
         }
@@ -1311,14 +1316,16 @@ fn build_user_content(
     for audio in &audios {
         if !allows("audio") {
             text_part.push_str(&format!(
-                "\n\n[audio attachment '{}' omitted: this model does not accept audio input]",
+                "\n\n[IMPORTANT: audio attachment '{}' was NOT delivered to you. You cannot hear it. \
+                 Say so if asked and never invent its contents.]",
                 audio.name
             ));
             continue;
         }
         if provider_kind == "anthropic" {
             text_part.push_str(&format!(
-                "\n\n[audio attachment '{}' omitted: Anthropic does not support audio input]",
+                "\n\n[IMPORTANT: audio attachment '{}' was NOT delivered to you. Anthropic does not \
+                 accept audio input. You cannot hear it. Say so if asked.]",
                 audio.name
             ));
             continue;
@@ -1337,7 +1344,8 @@ fn build_user_content(
         }
         let Some(format) = audio_format(&mime) else {
             text_part.push_str(&format!(
-                "\n\n[audio attachment '{}' omitted: this endpoint accepts mp3 and wav only]",
+                "\n\n[IMPORTANT: audio attachment '{}' was NOT delivered to you. This endpoint accepts \
+                 mp3 and wav only. You cannot hear it. Say so if asked.]",
                 audio.name
             ));
             continue;
@@ -1351,15 +1359,16 @@ fn build_user_content(
     for video in &videos {
         if !allows("video") {
             text_part.push_str(&format!(
-                "\n\n[video attachment '{}' omitted: this model does not accept video input]",
+                "\n\n[IMPORTANT: video attachment '{}' was NOT delivered to you. You cannot watch it. \
+                 Say so if asked and never describe frames or its contents.]",
                 video.name
             ));
             continue;
         }
-        if !gemini {
+        if provider_kind == "anthropic" {
             text_part.push_str(&format!(
-                "\n\n[video attachment '{}' omitted: only Gemini and Vertex accept video input; \
-                 attach individual frames as images instead]",
+                "\n\n[IMPORTANT: video attachment '{}' was NOT delivered to you. Anthropic does not \
+                 accept video input. You cannot watch it. Say so if asked.]",
                 video.name
             ));
             continue;
@@ -1367,10 +1376,27 @@ fn build_user_content(
         let Some((mime, data)) = split_data_uri(&video.data) else {
             continue;
         };
-        parts.push(json!({
-            "type": "video_inline",
-            "video_inline": { "mime": mime, "data": data }
-        }));
+        if gemini {
+            parts.push(json!({
+                "type": "video_inline",
+                "video_inline": { "mime": mime, "data": data }
+            }));
+        } else {
+            // OpenAI-compatible servers that support video (vLLM, Qwen,
+            // OpenRouter, …) take the de-facto `video_url` content part.
+            parts.push(json!({
+                "type": "video_url",
+                "video_url": { "url": format!("data:{mime};base64,{data}") }
+            }));
+        }
+        video_delivered = true;
+    }
+
+    if video_delivered {
+        text_part.push_str(
+            "\n\n[A video is attached. Describe only what you can actually observe in it. If the \
+             endpoint did not deliver the video, say so instead of guessing or inventing frames.]",
+        );
     }
 
     if parts.is_empty() {
@@ -1379,6 +1405,31 @@ fn build_user_content(
 
     parts.insert(0, json!({ "type": "text", "text": text_part }));
     Value::Array(parts)
+}
+
+/// Drop `video_url` content parts from a copy of the history and leave a note.
+/// Some OpenAI-compatible servers advertise video but reject the part itself.
+fn strip_video_parts(messages: &[Value]) -> (Vec<Value>, usize) {
+    let mut out = messages.to_vec();
+    let mut removed = 0usize;
+    for message in out.iter_mut() {
+        let Some(parts) = message["content"].as_array_mut() else {
+            continue;
+        };
+        let before = parts.len();
+        parts.retain(|part| part["type"].as_str() != Some("video_url"));
+        let gone = before - parts.len();
+        if gone > 0 {
+            removed += gone;
+            parts.push(json!({
+                "type": "text",
+                "text": format!(
+                    "[{gone} video attachment(s) omitted: the endpoint rejected video input]"
+                )
+            }));
+        }
+    }
+    (out, removed)
 }
 
 fn tool_definitions(job: &StreamJob) -> Value {
@@ -5679,6 +5730,24 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             if let Ok(next) = job.send_stream(retry).await {
                 response = next;
                 status = response.status();
+            }
+        }
+        // Some servers advertise video and still reject the `video_url` part;
+        // drop those parts once and keep a text note instead of failing.
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            let (fallback_messages, removed) = strip_video_parts(&messages);
+            if removed > 0 {
+                messages = fallback_messages;
+                let mut fallback = body.clone();
+                fallback["messages"] = json!(messages);
+                let mut retry = job.stream_client.post(&url).json(&fallback);
+                if let Some(key) = job.api_key.as_ref() {
+                    retry = retry.bearer_auth(key);
+                }
+                if let Ok(next) = job.send_stream(retry).await {
+                    response = next;
+                    status = response.status();
+                }
             }
         }
         if !status.is_success() {
