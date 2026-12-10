@@ -200,6 +200,8 @@
   "chat.imageUnsupported": "Выбранная модель не принимает изображения",
   "chat.audioUnsupported": "Выбранная модель не принимает аудио",
   "chat.videoUnsupported": "Выбранная модель не принимает видео",
+  "chat.audioFormatUnsupported": "Этот endpoint принимает только mp3 и wav",
+  "chat.blockedAttachments": "Уберите вложения, которые не принимает выбранная модель",
   "documents.failed": "Не удалось прочитать",
   "documents.pagesShort": "стр.",
   "documents.warnScanned": "Текстовый слой не найден — похоже на скан; OCR не поддерживается.",

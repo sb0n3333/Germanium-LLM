@@ -200,6 +200,8 @@
   "chat.imageUnsupported": "The selected model does not accept images",
   "chat.audioUnsupported": "The selected model does not accept audio",
   "chat.videoUnsupported": "The selected model does not accept video",
+  "chat.audioFormatUnsupported": "This endpoint accepts mp3 and wav audio only",
+  "chat.blockedAttachments": "Remove attachments the selected model cannot accept",
   "documents.failed": "Could not read",
   "documents.pagesShort": "p.",
   "documents.warnScanned": "No text layer found — likely a scan; OCR is not supported.",

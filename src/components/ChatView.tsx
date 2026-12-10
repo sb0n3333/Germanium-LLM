@@ -1673,6 +1673,28 @@ function BubbleInner({
   const isEditing = Boolean(message && isUser && editingId === message.id);
   const editText = draft ?? message?.content ?? "";
   const editFiles = editAttachments ?? [];
+  const models = useStore((s) => s.models);
+  const providers = useStore((s) => s.providers);
+  const conversations = useStore((s) => s.conversations);
+  const conversation = conversations.find(
+    (c) => c.id === message?.conversationId,
+  );
+  const providerKind =
+    providers.find((p) => p.id === conversation?.providerId)?.kind ?? "openai";
+  const inputModalities = (() => {
+    const model = models.find(
+      (m) =>
+        m.providerId === conversation?.providerId &&
+        m.modelId === conversation?.model,
+    );
+    return model?.inputModalities
+      ? model.inputModalities
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : [];
+  })();
+  const editBlocked = editFiles.some((item) => Boolean(item.error));
   const canEdit = Boolean(message && isUser && !activeStream);
 
   // The custom context menu opens the inline editor for the right user message.
@@ -1691,7 +1713,12 @@ function BubbleInner({
   if (actualRole === "system") return null;
 
   const commitEdit = () => {
-    if (!message || (!editText.trim() && editFiles.length === 0) || activeStream)
+    if (
+      !message ||
+      (!editText.trim() && editFiles.length === 0) ||
+      activeStream ||
+      editBlocked
+    )
       return;
     void sendEditedMessage(message.id, editText, editAction, editFiles);
   };
@@ -1910,7 +1937,15 @@ function BubbleInner({
                   if (read.length === 0) return;
                   const current =
                     useStore.getState().editAttachments[message.id] ?? [];
-                  setEditAttachments(message.id, [...current, ...read]);
+                  setEditAttachments(
+                    message.id,
+                    annotateAttachments(
+                      [...current, ...read],
+                      inputModalities,
+                      providerKind,
+                      t,
+                    ),
+                  );
                 }}
               />
               <button
@@ -1943,7 +1978,8 @@ function BubbleInner({
                   onClick={commitEdit}
                   disabled={
                     (!editText.trim() && editFiles.length === 0) ||
-                    Boolean(activeStream)
+                    Boolean(activeStream) ||
+                    editBlocked
                   }
                 >
                   {t("chat.editSend")}
@@ -2168,8 +2204,43 @@ async function readAttachments(files: ArrayLike<File>): Promise<Attachment[]> {
   return out;
 }
 
-const DOCUMENT_EXTENSIONS = /\.(pdf|docx|odt|xlsx|xlsm|pptx|epub|rtf)$/i;
+/// Mark attachments the selected model cannot accept. The composer blocks
+/// sending while any chip carries an error, so an unsupported file never
+/// reaches the prompt and the model cannot describe something it never got.
+function annotateAttachments(
+  items: Attachment[],
+  inputModalities: string[],
+  providerKind: string,
+  t: (key: string) => string,
+): Attachment[] {
+  return items.map((item) => {
+    if (item.error || item.kind === "text") return item;
+    if (
+      inputModalities.length > 0 &&
+      !inputModalities.includes(item.kind as string)
+    ) {
+      const key =
+        item.kind === "video"
+          ? "chat.videoUnsupported"
+          : item.kind === "audio"
+            ? "chat.audioUnsupported"
+            : "chat.imageUnsupported";
+      return { ...item, error: t(key) };
+    }
+    // OpenAI-compatible endpoints only take mp3 and wav audio.
+    if (
+      item.kind === "audio" &&
+      providerKind !== "gemini" &&
+      providerKind !== "vertex" &&
+      !/^audio\/(mpeg|mp3|x-wav|wav|wave)$/i.test(item.mime)
+    ) {
+      return { ...item, error: t("chat.audioFormatUnsupported") };
+    }
+    return item;
+  });
+}
 
+const DOCUMENT_EXTENSIONS = /\.(pdf|docx|odt|xlsx|xlsm|pptx|epub|rtf)$/i;
 const DOCUMENT_MIMES = new Set([
   "application/pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -2345,9 +2416,12 @@ function Composer({
   const { t } = useI18n();
   const promptTemplates = useStore((s) => s.promptTemplates);
   const models = useStore((s) => s.models);
+  const providers = useStore((s) => s.providers);
   const [value, setValue] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [dragging, setDragging] = useState(false);
+  const providerKind =
+    providers.find((provider) => provider.id === conv.providerId)?.kind ?? "openai";
   const inputModalities = (() => {
     const model = models.find(
       (m) => m.providerId === conv.providerId && m.modelId === conv.model,
@@ -2359,24 +2433,13 @@ function Composer({
           .filter(Boolean)
       : [];
   })();
-  // Flag attachments the selected model cannot take, so a missing file is
-  // visible before sending instead of the model inventing its contents.
+  // Flag attachments the selected model cannot take, so an unsupported file is
+  // stopped in the composer instead of reaching the prompt.
   const annotate = (items: Attachment[]): Attachment[] =>
-    items.map((item) => {
-      if (item.error || item.kind === "text" || inputModalities.length === 0) {
-        return item;
-      }
-      if (inputModalities.includes(item.kind as string)) return item;
-      const key =
-        item.kind === "video"
-          ? "chat.videoUnsupported"
-          : item.kind === "audio"
-            ? "chat.audioUnsupported"
-            : "chat.imageUnsupported";
-      return { ...item, error: t(key) };
-    });
+    annotateAttachments(items, inputModalities, providerKind, t);
   const annotateRef = useRef(annotate);
   annotateRef.current = annotate;
+  const blocked = attachments.some((item) => Boolean(item.error));
   const [selected, setSelected] = useState(0);
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -2435,6 +2498,9 @@ function Composer({
 
   const submit = () => {
     if (disabled) return;
+    // Unsupported attachments would be dropped by the backend, which used to
+    // make the model describe a file it never received. Block instead.
+    if (attachments.some((item) => item.error)) return;
     const trimmed = value.trim();
     if (promptOpen) {
       if (promptMatches.length > 0) {
@@ -2611,6 +2677,11 @@ function Composer({
             setAttachments((prev) => prev.filter((_, j) => j !== i))
           }
         />
+        {blocked && (
+          <p className="mb-2 text-[11px] font-medium text-[var(--danger)]">
+            {t("chat.blockedAttachments")}
+          </p>
+        )}
 
         <div className="surface-raised flex flex-col gap-1 rounded-2xl bg-[var(--bg-elev)] p-2 pl-1.5 transition-colors focus-within:border-[var(--border-strong)]">
           <div className="flex items-end gap-2">

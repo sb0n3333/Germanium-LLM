@@ -1193,9 +1193,6 @@ fn capabilities_section(
 
     text.push_str(
         "- Text attachments are appended to the user message.\n\
-         - Attachments are only delivered when the selected model accepts that input type. If the prompt \
-         says an attachment was NOT delivered, the file never reached you: tell the user plainly that you \
-         cannot see, hear or watch it, and never describe its contents or guess at frames.\n\
          - You have no access beyond the tools listed above: no unrestricted network access, no file access \
          outside the listed folders, and no GUI control unless the GUI tools are listed.\n\
          - When the user asks what you can do, answer from this list instead of guessing.\n",
@@ -1266,15 +1263,6 @@ fn build_user_content(
     {
         text_part.push_str(&format!("\n\n--- file: {} ---\n{}", a.name, a.data));
     }
-    // A file that failed to prepare used to vanish without a word, which made
-    // "the attachment is ignored" impossible to explain. Tell the model.
-    for a in attachments.iter().filter(|a| a.error.is_some()) {
-        text_part.push_str(&format!(
-            "\n\n[attachment '{}' could not be attached: {}]",
-            a.name,
-            a.error.as_deref().unwrap_or("unknown error")
-        ));
-    }
 
     let images: Vec<&Attachment> = attachments
         .iter()
@@ -1294,109 +1282,64 @@ fn build_user_content(
     }
 
     let mut parts: Vec<Value> = Vec::new();
-    let mut video_delivered = false;
 
-    if !images.is_empty() {
-        if allows("image") {
-            for img in &images {
+    // The composer blocks attachments the selected model cannot take, so a
+    // type that slips through here is simply skipped: the prompt stays clean.
+    if allows("image") {
+        for img in &images {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": img.data }
+            }));
+        }
+    }
+
+    if allows("audio") {
+        for audio in &audios {
+            if provider_kind == "anthropic" {
+                continue;
+            }
+            let Some((mime, data)) = split_data_uri(&audio.data) else {
+                continue;
+            };
+            // Gemini takes any audio mime inline; OpenAI-compatible endpoints
+            // only accept mp3 and wav.
+            if gemini {
                 parts.push(json!({
-                    "type": "image_url",
-                    "image_url": { "url": img.data }
+                    "type": "audio_inline",
+                    "audio_inline": { "mime": mime, "data": data }
+                }));
+                continue;
+            }
+            let Some(format) = audio_format(&mime) else {
+                continue;
+            };
+            parts.push(json!({
+                "type": "input_audio",
+                "input_audio": { "data": data, "format": format }
+            }));
+        }
+    }
+
+    if allows("video") && provider_kind != "anthropic" {
+        for video in &videos {
+            let Some((mime, data)) = split_data_uri(&video.data) else {
+                continue;
+            };
+            if gemini {
+                parts.push(json!({
+                    "type": "video_inline",
+                    "video_inline": { "mime": mime, "data": data }
+                }));
+            } else {
+                // OpenAI-compatible servers that support video (vLLM, Qwen,
+                // OpenRouter, …) take the de-facto `video_url` content part.
+                parts.push(json!({
+                    "type": "video_url",
+                    "video_url": { "url": format!("data:{mime};base64,{data}") }
                 }));
             }
-        } else {
-            text_part.push_str(&format!(
-                "\n\n[IMPORTANT: {} image attachment(s) were NOT delivered to you. You cannot see \
-                 them. Say so if asked and never describe their contents.]",
-                images.len()
-            ));
         }
-    }
-
-    for audio in &audios {
-        if !allows("audio") {
-            text_part.push_str(&format!(
-                "\n\n[IMPORTANT: audio attachment '{}' was NOT delivered to you. You cannot hear it. \
-                 Say so if asked and never invent its contents.]",
-                audio.name
-            ));
-            continue;
-        }
-        if provider_kind == "anthropic" {
-            text_part.push_str(&format!(
-                "\n\n[IMPORTANT: audio attachment '{}' was NOT delivered to you. Anthropic does not \
-                 accept audio input. You cannot hear it. Say so if asked.]",
-                audio.name
-            ));
-            continue;
-        }
-        let Some((mime, data)) = split_data_uri(&audio.data) else {
-            continue;
-        };
-        // Gemini takes any audio mime inline; OpenAI-compatible endpoints only
-        // accept mp3 and wav, so everything else is reported instead of dropped.
-        if gemini {
-            parts.push(json!({
-                "type": "audio_inline",
-                "audio_inline": { "mime": mime, "data": data }
-            }));
-            continue;
-        }
-        let Some(format) = audio_format(&mime) else {
-            text_part.push_str(&format!(
-                "\n\n[IMPORTANT: audio attachment '{}' was NOT delivered to you. This endpoint accepts \
-                 mp3 and wav only. You cannot hear it. Say so if asked.]",
-                audio.name
-            ));
-            continue;
-        };
-        parts.push(json!({
-            "type": "input_audio",
-            "input_audio": { "data": data, "format": format }
-        }));
-    }
-
-    for video in &videos {
-        if !allows("video") {
-            text_part.push_str(&format!(
-                "\n\n[IMPORTANT: video attachment '{}' was NOT delivered to you. You cannot watch it. \
-                 Say so if asked and never describe frames or its contents.]",
-                video.name
-            ));
-            continue;
-        }
-        if provider_kind == "anthropic" {
-            text_part.push_str(&format!(
-                "\n\n[IMPORTANT: video attachment '{}' was NOT delivered to you. Anthropic does not \
-                 accept video input. You cannot watch it. Say so if asked.]",
-                video.name
-            ));
-            continue;
-        }
-        let Some((mime, data)) = split_data_uri(&video.data) else {
-            continue;
-        };
-        if gemini {
-            parts.push(json!({
-                "type": "video_inline",
-                "video_inline": { "mime": mime, "data": data }
-            }));
-        } else {
-            // OpenAI-compatible servers that support video (vLLM, Qwen,
-            // OpenRouter, …) take the de-facto `video_url` content part.
-            parts.push(json!({
-                "type": "video_url",
-                "video_url": { "url": format!("data:{mime};base64,{data}") }
-            }));
-        }
-        video_delivered = true;
-    }
-
-    if video_delivered {
-        text_part.push_str(
-            "\n\n[A video is attached. Describe only what you can actually observe in it. If the \
-             endpoint did not deliver the video, say so instead of guessing or inventing frames.]",
-        );
     }
 
     if parts.is_empty() {
@@ -1407,8 +1350,8 @@ fn build_user_content(
     Value::Array(parts)
 }
 
-/// Drop `video_url` content parts from a copy of the history and leave a note.
-/// Some OpenAI-compatible servers advertise video but reject the part itself.
+/// Drop `video_url` content parts from a copy of the history. Some
+/// OpenAI-compatible servers advertise video and still reject the part.
 fn strip_video_parts(messages: &[Value]) -> (Vec<Value>, usize) {
     let mut out = messages.to_vec();
     let mut removed = 0usize;
@@ -1418,16 +1361,7 @@ fn strip_video_parts(messages: &[Value]) -> (Vec<Value>, usize) {
         };
         let before = parts.len();
         parts.retain(|part| part["type"].as_str() != Some("video_url"));
-        let gone = before - parts.len();
-        if gone > 0 {
-            removed += gone;
-            parts.push(json!({
-                "type": "text",
-                "text": format!(
-                    "[{gone} video attachment(s) omitted: the endpoint rejected video input]"
-                )
-            }));
-        }
+        removed += before - parts.len();
     }
     (out, removed)
 }
