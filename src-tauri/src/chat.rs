@@ -3530,28 +3530,53 @@ impl StreamJob {
                 if query.is_empty() {
                     return "browser_search: empty query".to_string();
                 }
-                let url = format!("https://html.duckduckgo.com/html/?q={}", url_encode(query));
-                let label = match crate::browser::open_or_navigate(&self.app, &url).await {
-                    Ok(label) => label,
-                    Err(e) => return format!("browser_search failed: {e}"),
-                };
-                let mut best = String::new();
-                for _ in 0..8 {
-                    tokio::time::sleep(Duration::from_millis(1000)).await;
-                    if let Ok(page) = crate::browser::page_content(&self.app, &label).await {
-                        if page.url.contains("duckduckgo") && page.text.len() > best.len() {
+                let encoded = url_encode(query);
+                // DuckDuckGo's html endpoint now often redirects a fresh profile
+                // to its landing page. `lite` is a plain HTML page and is tried
+                // first; the html endpoint stays as a fallback.
+                let targets = [
+                    format!("https://lite.duckduckgo.com/lite/?q={encoded}"),
+                    format!("https://html.duckduckgo.com/html/?q={encoded}"),
+                ];
+                let mut problem = String::new();
+                for url in targets {
+                    let label = match crate::browser::open_or_navigate(&self.app, &url).await {
+                        Ok(label) => label,
+                        Err(e) => {
+                            problem = e;
+                            continue;
+                        }
+                    };
+                    let mut best = String::new();
+                    for _ in 0..10 {
+                        if self.cancel.load(Ordering::SeqCst) {
+                            return "Tool call cancelled.".to_string();
+                        }
+                        tokio::time::sleep(Duration::from_millis(1000)).await;
+                        let Ok(page) = crate::browser::page_content(&self.app, &label).await else {
+                            continue;
+                        };
+                        // A landing page has no query in its URL; returning that
+                        // text made the model flail with more browser_open calls.
+                        if !page.url.contains("q=") {
+                            continue;
+                        }
+                        if page.text.len() > best.len() {
                             best = format_page(&page, 25000);
                         }
                         if page.text.trim().len() > 400 {
                             break;
                         }
                     }
+                    if !best.is_empty() {
+                        return best;
+                    }
+                    problem = format!("{} redirected away from the results page", url);
                 }
-                if best.is_empty() {
-                    "browser_search returned an empty page; the search engine may be blocking the embedded browser".to_string()
-                } else {
-                    best
-                }
+                format!(
+                    "browser_search failed: {problem}. The search engine did not return results to the \
+                     embedded browser; use web_search, or browser_open with a direct URL."
+                )
             }
             "skill_load" => {
                 if !self.skills {

@@ -900,9 +900,6 @@ const BROWSER_THEME_SCRIPT = `(() => {
 export function BrowserPanel({ tab }: { tab: DockTab }) {
   const { t } = useI18n();
   const updateTab = useStore((s) => s.updateDockTab);
-  // The app root is CSS-scaled, so getBoundingClientRect() returns
-  // post-transform pixels; the native child webview expects unscaled ones.
-  const uiScale = useStore((s) => s.uiScale);
   const label = browserLabel(tab.id);
   const hostRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -953,12 +950,17 @@ export function BrowserPanel({ tab }: { tab: DockTab }) {
     let cancelled = false;
     const startUrl = tab.url || settingsRefValue.current.startPage;
     const rect = hostRef.current?.getBoundingClientRect();
+    // `getBoundingClientRect()` already returns viewport pixels: the root is
+    // CSS-scaled, but the rect is measured after that transform. Tauri's
+    // LogicalPosition is in the same DIP space, so the values are used as-is.
+    // Dividing by `uiScale` here shifted the webview left and up whenever the
+    // interface scale was not 100%.
     const bounds = rect
       ? {
-          x: rect.left / uiScale,
-          y: rect.top / uiScale,
-          width: rect.width / uiScale,
-          height: rect.height / uiScale,
+          x: rect.left,
+          y: rect.top,
+          width: rect.width,
+          height: rect.height,
         }
       : { x: 0, y: 0, width: 10, height: 10 };
     void api
@@ -987,17 +989,27 @@ export function BrowserPanel({ tab }: { tab: DockTab }) {
     const el = hostRef.current;
     if (!el) return;
     let frame = 0;
+    let last = "";
     const apply = () => {
       frame = 0;
       const rect = el.getBoundingClientRect();
-      void api
-        .browserSetBounds(label, {
-          x: rect.left / uiScale,
-          y: rect.top / uiScale,
-          width: rect.width / uiScale,
-          height: rect.height / uiScale,
-        })
-        .catch(() => undefined);
+      if (rect.width < 1 || rect.height < 1) return;
+      const next = {
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+      };
+      // The webview is a separate native child window: it does not follow CSS
+      // layout. A moved panel (sidebar drag, dock resize, fullscreen toggle,
+      // open/close animation) keeps its size, so ResizeObserver never fires and
+      // the webview used to stay behind, floating over the chat.
+      const key = [next.x, next.y, next.width, next.height]
+        .map((value) => Math.round(value))
+        .join(",");
+      if (key === last) return;
+      last = key;
+      void api.browserSetBounds(label, next).catch(() => undefined);
     };
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(apply);
@@ -1006,12 +1018,16 @@ export function BrowserPanel({ tab }: { tab: DockTab }) {
     const observer = new ResizeObserver(schedule);
     observer.observe(el);
     window.addEventListener("resize", schedule);
+    // Position drift without a size change is invisible to ResizeObserver, so
+    // the rect is also compared on a short timer.
+    const drift = window.setInterval(apply, 250);
     return () => {
-      cancelAnimationFrame(frame);
+      if (frame) cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener("resize", schedule);
+      window.clearInterval(drift);
     };
-  }, [ready, label, uiScale]);
+  }, [ready, label]);
 
   useEffect(() => {
     if (!ready) return;
