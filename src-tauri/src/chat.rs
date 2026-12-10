@@ -4681,7 +4681,7 @@ fn gemini_thinking_budget(effort: &str) -> i64 {
 /// Ask an OpenAI-compatible endpoint to stop reasoning. Providers expose this
 /// under different names, so pick the best-known switch for each host and fall
 /// back to `reasoning_effort: "none"`.
-fn disable_openai_reasoning(body: &mut Value, base_url: &str) {
+pub(crate) fn disable_openai_reasoning(body: &mut Value, base_url: &str) {
     let host = base_url.to_ascii_lowercase();
     if host.contains("openrouter.ai") {
         body["reasoning"] = json!({ "enabled": false });

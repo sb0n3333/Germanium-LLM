@@ -6,14 +6,19 @@ use crate::vertex;
 
 /// One-shot, non-streaming completion shared by background tasks, decision
 /// workflows and compaction. Returns the assistant text.
+///
+/// `max_tokens` is optional: proxied/OpenAI-compatible endpoints use their own
+/// default when it is absent, and a hard cap is exactly what made reasoning
+/// models return an empty answer. Anthropic still requires it.
 pub async fn complete(
     state: &AppState,
     provider: &Provider,
     model: &str,
     system: Option<&str>,
     prompt: &str,
-    max_tokens: u32,
+    max_tokens: Option<u32>,
     temperature: f32,
+    reasoning_off: bool,
 ) -> Result<String, String> {
     let base = provider.base_url.trim().trim_end_matches('/');
     match provider.kind.as_str() {
@@ -24,29 +29,63 @@ pub async fn complete(
                 messages.push(json!({ "role": "system", "content": system }));
             }
             messages.push(json!({ "role": "user", "content": prompt }));
-            let body = json!({
+            let mut body = json!({
                 "model": model,
                 "stream": false,
                 "temperature": temperature,
-                "max_tokens": max_tokens,
                 "messages": messages,
             });
-            let mut request = state.client.post(&url).json(&body);
-            if let Some(key) = state::get_api_key(&provider.id) {
-                request = request.bearer_auth(key);
+            if let Some(max) = max_tokens {
+                body["max_tokens"] = json!(max);
             }
-            let value = send_json(request).await?;
-            Ok(value["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_string())
+            if reasoning_off {
+                crate::chat::disable_openai_reasoning(&mut body, base);
+            }
+            let send = |body: Value| {
+                let mut request = state.client.post(&url).json(&body);
+                if let Some(key) = state::get_api_key(&provider.id) {
+                    request = request.bearer_auth(key);
+                }
+                async move { send_json(request).await }
+            };
+            let value = match send(body.clone()).await {
+                Ok(value) => value,
+                // A gateway that does not understand the reasoning hint gets
+                // one retry without it instead of failing the whole run.
+                Err(error) if reasoning_off && error.starts_with("HTTP 400") => {
+                    let mut fallback = body.clone();
+                    if let Some(map) = fallback.as_object_mut() {
+                        map.remove("reasoning");
+                        map.remove("thinking");
+                        map.remove("enable_thinking");
+                        map.remove("reasoning_effort");
+                    }
+                    send(fallback).await?
+                }
+                Err(error) => return Err(error),
+            };
+            let choice = &value["choices"][0];
+            let message = &choice["message"];
+            let text = message["content"].as_str().unwrap_or("").trim().to_string();
+            if text.is_empty() {
+                return Err(empty_reply_diagnostic(
+                    choice["finish_reason"].as_str().unwrap_or("unknown"),
+                    value["usage"]["completion_tokens"].as_i64().unwrap_or(0),
+                    message["reasoning_content"]
+                        .as_str()
+                        .map(|reasoning| reasoning.chars().count())
+                        .unwrap_or(0),
+                ));
+            }
+            Ok(text)
         }
         "anthropic" => {
             let url = format!("{base}/v1/messages");
+            // Anthropic requires max_tokens; there is no provider default.
+            let max = max_tokens.unwrap_or(8192).max(1024);
             let mut body = json!({
                 "model": model,
-                "max_tokens": max_tokens,
+                "max_tokens": max,
                 "temperature": temperature,
                 "messages": [{ "role": "user", "content": prompt }],
             });
@@ -62,7 +101,7 @@ pub async fn complete(
                 request = request.header("x-api-key", key);
             }
             let value = send_json(request).await?;
-            Ok(value["content"]
+            let text = value["content"]
                 .as_array()
                 .map(|parts| {
                     parts
@@ -73,26 +112,20 @@ pub async fn complete(
                 })
                 .unwrap_or_default()
                 .trim()
-                .to_string())
+                .to_string();
+            if text.is_empty() {
+                return Err(empty_reply_diagnostic(
+                    value["stop_reason"].as_str().unwrap_or("unknown"),
+                    value["usage"]["output_tokens"].as_i64().unwrap_or(0),
+                    0,
+                ));
+            }
+            Ok(text)
         }
         "gemini" => {
             let url = format!("{base}/models/{model}:generateContent");
-            let mut body = json!({
-                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-                "generationConfig": {
-                    "maxOutputTokens": max_tokens,
-                    "temperature": temperature,
-                },
-            });
-            if let Some(system) = system.filter(|s| !s.trim().is_empty()) {
-                body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
-            }
-            let mut request = state.client.post(&url).json(&body);
-            if let Some(key) = state::get_api_key(&provider.id) {
-                request = request.header("x-goog-api-key", key);
-            }
-            let value = send_json(request).await?;
-            Ok(gemini_text(&value))
+            let value = send_gemini(state, provider, &url, None, system, prompt, max_tokens, temperature, reasoning_off).await?;
+            finish_gemini(&value)
         }
         "vertex" => {
             let config = {
@@ -111,34 +144,102 @@ pub async fn complete(
                 vertex::endpoint_base(&config),
                 model_name
             );
-            let mut body = json!({
-                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-                "generationConfig": {
-                    "maxOutputTokens": max_tokens,
-                    "temperature": temperature,
-                },
-            });
-            if let Some(system) = system.filter(|s| !s.trim().is_empty()) {
-                body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
-            }
-            let token = vertex::access_token(
-                &state.client,
-                &state.vertex_tokens,
-                &provider.id,
-                &config,
-                false,
+            let value = send_gemini(
+                state,
+                provider,
+                &url,
+                Some(&config),
+                system,
+                prompt,
+                max_tokens,
+                temperature,
+                reasoning_off,
             )
             .await?;
-            let request = state.client.post(&url).bearer_auth(token).json(&body);
-            let value = send_json(request).await?;
-            Ok(gemini_text(&value))
+            finish_gemini(&value)
         }
         other => Err(format!("provider kind '{other}' is not supported")),
     }
 }
 
-fn gemini_text(value: &Value) -> String {
-    value["candidates"][0]["content"]["parts"]
+fn empty_reply_diagnostic(finish: &str, completion_tokens: i64, reasoning_chars: usize) -> String {
+    if reasoning_chars > 0 {
+        format!(
+            "the model returned no text (finish_reason={finish}, completion_tokens={completion_tokens}, \
+             {reasoning_chars} reasoning chars). Its thinking budget consumed the whole reply; retry with \
+             reasoning off or without a token cap."
+        )
+    } else {
+        format!(
+            "the model returned no text (finish_reason={finish}, completion_tokens={completion_tokens})"
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_gemini(
+    state: &AppState,
+    provider: &Provider,
+    url: &str,
+    config: Option<&vertex::VertexConfig>,
+    system: Option<&str>,
+    prompt: &str,
+    max_tokens: Option<u32>,
+    temperature: f32,
+    reasoning_off: bool,
+) -> Result<Value, String> {
+    let mut body = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+    });
+    if let Some(system) = system.filter(|s| !s.trim().is_empty()) {
+        body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+    }
+    let mut generation = json!({ "temperature": temperature });
+    if let Some(max) = max_tokens {
+        generation["maxOutputTokens"] = json!(max);
+    }
+    if reasoning_off {
+        generation["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+    }
+    body["generationConfig"] = generation;
+
+    let mut attempt = 0;
+    loop {
+        let mut request = state.client.post(url).json(&body);
+        if let Some(config) = config {
+            let token = vertex::access_token(
+                &state.client,
+                &state.vertex_tokens,
+                &provider.id,
+                config,
+                attempt > 0,
+            )
+            .await?;
+            request = request.bearer_auth(token);
+        } else if let Some(key) = state::get_api_key(&provider.id) {
+            request = request.header("x-goog-api-key", key);
+        }
+        match send_json(request).await {
+            Ok(value) => return Ok(value),
+            // Older Gemini models reject thinkingConfig outright; drop it once.
+            Err(error)
+                if attempt == 0
+                    && error.starts_with("HTTP 400")
+                    && body["generationConfig"].get("thinkingConfig").is_some() =>
+            {
+                attempt = 1;
+                if let Some(config) = body["generationConfig"].as_object_mut() {
+                    config.remove("thinkingConfig");
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn finish_gemini(value: &Value) -> Result<String, String> {
+    let candidate = &value["candidates"][0];
+    let text = candidate["content"]["parts"]
         .as_array()
         .map(|parts| {
             parts
@@ -149,7 +250,17 @@ fn gemini_text(value: &Value) -> String {
         })
         .unwrap_or_default()
         .trim()
-        .to_string()
+        .to_string();
+    if text.is_empty() {
+        return Err(empty_reply_diagnostic(
+            candidate["finishReason"].as_str().unwrap_or("unknown"),
+            value["usageMetadata"]["candidatesTokenCount"]
+                .as_i64()
+                .unwrap_or(0),
+            0,
+        ));
+    }
+    Ok(text)
 }
 
 async fn send_json(request: reqwest::RequestBuilder) -> Result<Value, String> {

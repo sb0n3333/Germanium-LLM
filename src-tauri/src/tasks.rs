@@ -366,8 +366,9 @@ async fn execute_run(state: &AppState, task_id: &str, run_id: &str) {
             &model,
             Some(TASK_SYSTEM),
             &task.prompt,
-            4000,
+            Some(4000),
             0.4,
+            false,
         )
         .await
     }

@@ -1168,7 +1168,7 @@ pub async fn analyze_decision(
     );
     let system = "You are a rigorous decision analyst. Be concrete and avoid generic filler. \
         Use only the options and criteria provided; do not invent new options.";
-    complete::complete(&state, &provider, &model, Some(system), &prompt, 4000, 0.3).await
+    complete::complete(&state, &provider, &model, Some(system), &prompt, Some(4000), 0.3, false).await
 }
 
 #[tauri::command]
@@ -1832,12 +1832,21 @@ pub async fn compact_conversation(
     }
     // Keep the *recent* half: the summary's "open questions / next steps" come
     // from the latest turns, so trimming from the front would drop exactly what
-    // matters and describe a stale prefix instead.
-    let transcript: String = if transcript.chars().count() > 800_000 {
+    // matters and describe a stale prefix instead. The budget follows the
+    // model's context window instead of a fixed character count.
+    let context_tokens = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        db::model_limits(&conn, &provider.id, &model).and_then(|(context, _)| context)
+    };
+    let budget_chars = context_tokens
+        .map(|tokens| (tokens.max(4_000) as f64 * 0.35 * 4.0) as usize)
+        .unwrap_or(800_000)
+        .clamp(20_000, 800_000);
+    let transcript: String = if transcript.chars().count() > budget_chars {
         transcript
             .chars()
             .rev()
-            .take(800_000)
+            .take(budget_chars)
             .collect::<String>()
             .chars()
             .rev()
@@ -1852,8 +1861,11 @@ pub async fn compact_conversation(
         &model,
         Some(COMPACT_PROMPT),
         &format!("Conversation mode: {}\n\nTranscript:\n{}", conv.mode, transcript),
-        4000,
+        // No output cap: the provider default is used, so a thinking model
+        // cannot spend the whole budget before writing the summary.
+        None,
         0.2,
+        true,
     )
     .await
     .map_err(|e| format!("compaction {e}"))?;
