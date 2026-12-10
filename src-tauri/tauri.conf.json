@@ -19,7 +19,8 @@
         "minHeight": 600,
         "center": true,
         "theme": "Dark",
-        "decorations": true
+        "decorations": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

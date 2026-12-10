@@ -308,17 +308,33 @@ pub async fn send_chat(
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         db::model_capabilities(&conn, &provider_id, &model).unwrap_or((true, true, true))
     };
-    let (output_modalities, model_tool_filter) = {
+    let (input_modalities, output_modalities, model_tool_filter) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         match db::model_profile(&conn, &provider_id, &model) {
-            Some((_input, output, tools_json)) => (
-                output.split(',')
+            Some((input, output, tools_json)) => (
+                input
+                    .split(',')
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect::<Vec<_>>(),
+                output
+                    .split(',')
                     .map(|item| item.trim().to_string())
                     .filter(|item| !item.is_empty())
                     .collect::<Vec<_>>(),
                 tools_json,
             ),
-            None => (vec!["text".to_string()], None),
+            // Unknown models keep the old permissive behaviour for text, images
+            // and audio; video is only sent to models that declare it.
+            None => (
+                vec![
+                    "text".to_string(),
+                    "image".to_string(),
+                    "audio".to_string(),
+                ],
+                vec!["text".to_string()],
+                None,
+            ),
         }
     };
     let max_output = {
@@ -714,7 +730,7 @@ pub async fn send_chat(
             }
             messages.push(json!({
                 "role": "user",
-                "content": build_user_content(&m.content, &m.attachments, vision, &provider.kind),
+                "content": build_user_content(&m.content, &m.attachments, &input_modalities, &provider.kind),
             }));
         } else if m.role == "assistant" && !m.content.trim().is_empty() {
             messages.push(json!({ "role": "assistant", "content": m.content }));
@@ -1234,31 +1250,50 @@ fn audio_format(mime: &str) -> Option<&'static str> {    match mime.to_ascii_low
 fn build_user_content(
     text: &str,
     attachments: &[Attachment],
-    allow_vision: bool,
+    input_modalities: &[String],
     provider_kind: &str,
 ) -> Value {
+    let allows = |kind: &str| input_modalities.iter().any(|item| item == kind);
+    let gemini = matches!(provider_kind, "gemini" | "vertex");
+
     let mut text_part = text.to_string();
-    for a in attachments.iter().filter(|a| a.kind == "text") {
+    for a in attachments
+        .iter()
+        .filter(|a| a.kind == "text" && a.error.is_none())
+    {
         text_part.push_str(&format!("\n\n--- file: {} ---\n{}", a.name, a.data));
+    }
+    // A file that failed to prepare used to vanish without a word, which made
+    // "the attachment is ignored" impossible to explain. Tell the model.
+    for a in attachments.iter().filter(|a| a.error.is_some()) {
+        text_part.push_str(&format!(
+            "\n\n[attachment '{}' could not be attached: {}]",
+            a.name,
+            a.error.as_deref().unwrap_or("unknown error")
+        ));
     }
 
     let images: Vec<&Attachment> = attachments
         .iter()
-        .filter(|a| a.kind == "image")
+        .filter(|a| a.kind == "image" && a.error.is_none())
         .collect();
     let audios: Vec<&Attachment> = attachments
         .iter()
-        .filter(|a| a.kind == "audio")
+        .filter(|a| a.kind == "audio" && a.error.is_none())
+        .collect();
+    let videos: Vec<&Attachment> = attachments
+        .iter()
+        .filter(|a| a.kind == "video" && a.error.is_none())
         .collect();
 
-    if images.is_empty() && audios.is_empty() {
+    if images.is_empty() && audios.is_empty() && videos.is_empty() {
         return Value::String(text_part);
     }
 
     let mut parts: Vec<Value> = Vec::new();
 
     if !images.is_empty() {
-        if allow_vision {
+        if allows("image") {
             for img in &images {
                 parts.push(json!({
                     "type": "image_url",
@@ -1267,13 +1302,20 @@ fn build_user_content(
             }
         } else {
             text_part.push_str(&format!(
-                "\n\n[{} image attachment(s) omitted: this model has vision disabled]",
+                "\n\n[{} image attachment(s) omitted: this model does not accept image input]",
                 images.len()
             ));
         }
     }
 
     for audio in &audios {
+        if !allows("audio") {
+            text_part.push_str(&format!(
+                "\n\n[audio attachment '{}' omitted: this model does not accept audio input]",
+                audio.name
+            ));
+            continue;
+        }
         if provider_kind == "anthropic" {
             text_part.push_str(&format!(
                 "\n\n[audio attachment '{}' omitted: Anthropic does not support audio input]",
@@ -1284,9 +1326,18 @@ fn build_user_content(
         let Some((mime, data)) = split_data_uri(&audio.data) else {
             continue;
         };
+        // Gemini takes any audio mime inline; OpenAI-compatible endpoints only
+        // accept mp3 and wav, so everything else is reported instead of dropped.
+        if gemini {
+            parts.push(json!({
+                "type": "audio_inline",
+                "audio_inline": { "mime": mime, "data": data }
+            }));
+            continue;
+        }
         let Some(format) = audio_format(&mime) else {
             text_part.push_str(&format!(
-                "\n\n[audio attachment '{}' omitted: unsupported audio format]",
+                "\n\n[audio attachment '{}' omitted: this endpoint accepts mp3 and wav only]",
                 audio.name
             ));
             continue;
@@ -1294,6 +1345,31 @@ fn build_user_content(
         parts.push(json!({
             "type": "input_audio",
             "input_audio": { "data": data, "format": format }
+        }));
+    }
+
+    for video in &videos {
+        if !allows("video") {
+            text_part.push_str(&format!(
+                "\n\n[video attachment '{}' omitted: this model does not accept video input]",
+                video.name
+            ));
+            continue;
+        }
+        if !gemini {
+            text_part.push_str(&format!(
+                "\n\n[video attachment '{}' omitted: only Gemini and Vertex accept video input; \
+                 attach individual frames as images instead]",
+                video.name
+            ));
+            continue;
+        }
+        let Some((mime, data)) = split_data_uri(&video.data) else {
+            continue;
+        };
+        parts.push(json!({
+            "type": "video_inline",
+            "video_inline": { "mime": mime, "data": data }
         }));
     }
 
@@ -4487,6 +4563,22 @@ fn gemini_parts_from_content(content: &Value) -> Vec<Value> {
                             } else {
                                 "audio/mpeg"
                             };
+                            parts.push(json!({
+                                "inlineData": { "mimeType": mime, "data": data }
+                            }));
+                        }
+                    }
+                    // Audio and video keep their original mime instead of being
+                    // forced into the OpenAI mp3/wav pair.
+                    Some(kind) if kind == "audio_inline" || kind == "video_inline" => {
+                        let fallback = if kind == "video_inline" {
+                            "video/mp4"
+                        } else {
+                            "audio/mpeg"
+                        };
+                        let mime = item[kind]["mime"].as_str().unwrap_or(fallback);
+                        let data = item[kind]["data"].as_str().unwrap_or("");
+                        if !data.is_empty() {
                             parts.push(json!({
                                 "inlineData": { "mimeType": mime, "data": data }
                             }));

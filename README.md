@@ -44,8 +44,8 @@ Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 - **Agent step visualisation**: live “Thought 3 s” reasoning timer, a collapsible summary of tool calls and expandable file-edit cards with `+N −M` line diffs
 - **Assistant presets**: reusable system prompts bundled with a model, temperature, reasoning effort, tool switches and a knowledge base
 - **Prompt library**: reusable prompt templates insertable with `/prompts` or the composer book button
-- File attachments: images (multimodal), audio (for models that accept audio input), text/code files and documents (PDF, DOCX, ODT, XLSX, PPTX, EPUB, RTF) with text extraction and page/character metadata
-- Drag & drop files into the composer, or paste files and screenshots with Ctrl+V
+- File attachments: images (multimodal), audio (for models that accept audio input), video (Gemini/Vertex models that accept video input, up to 15 MB), text/code files and documents (PDF, DOCX, ODT, XLSX, PPTX, EPUB, RTF) with text extraction and page/character metadata
+- Drag & drop files anywhere in the window, or paste files and screenshots with Ctrl+V
 - Speech tab: text-to-speech and speech-to-text via OpenAI-compatible endpoints
 - Local user profile: nickname and avatar next to user messages; assistant messages show the model logo and name
 - Image generation tab (OpenAI `/images/generations` format) with a separate image model field

@@ -10,6 +10,7 @@ import {
   Copy,
   FileAudio,
   FileText,
+  FileVideo,
   Gauge,
   MessagesSquare,
   Paperclip,
@@ -2080,14 +2081,38 @@ async function readAttachments(files: ArrayLike<File>): Promise<Attachment[]> {
   for (let i = 0; i < files.length; i += 1) {
     const file = files[i];
     const isDocument = isDocumentFile(file);
-    const limit = isDocument ? 20 * 1024 * 1024 : 12 * 1024 * 1024;
-    if (file.size > limit) continue;
+    const isVideo =
+      file.type.startsWith("video/") ||
+      /\.(mp4|m4v|webm|mov|mkv|avi)$/i.test(file.name);    const limit = isVideo
+      ? VIDEO_ATTACHMENT_LIMIT
+      : isDocument
+        ? 20 * 1024 * 1024
+        : 12 * 1024 * 1024;
+    if (file.size > limit) {
+      // Silent drops used to make "nothing happens" bugs impossible to explain.
+      out.push({
+        name: file.name,
+        mime: file.type || "application/octet-stream",
+        kind: isVideo ? "video" : "text",
+        data: "",
+        error: `Attachment is larger than ${Math.round(limit / (1024 * 1024))} MB`,
+      });
+      continue;
+    }
     if (file.type.startsWith("image/")) {
       const data = await readFileAsDataUrl(file);
       out.push({
         name: file.name,
         mime: file.type,
         kind: "image",
+        data,
+      });
+    } else if (isVideo && !file.type.startsWith("audio/")) {
+      const data = await readFileAsDataUrl(file);
+      out.push({
+        name: file.name,
+        mime: file.type || "video/mp4",
+        kind: "video",
         data,
       });
     } else if (
@@ -2185,7 +2210,11 @@ function documentWarnings(
 }
 
 const ATTACHMENT_ACCEPT =
-  "image/*,audio/*,text/*,.md,.markdown,.json,.csv,.log,.yml,.yaml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.cpp,.h,.sh,.ps1,.pdf,.docx,.odt,.xlsx,.xlsm,.pptx,.epub,.rtf";
+  "image/*,audio/*,video/*,text/*,.md,.markdown,.json,.csv,.log,.yml,.yaml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.cpp,.h,.sh,.ps1,.pdf,.docx,.odt,.xlsx,.xlsm,.pptx,.epub,.rtf,.mp4,.m4v,.webm,.mov,.mkv,.avi,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac";
+
+// Inline data URLs travel inside the request, so video is capped far below
+// what the file dialog would happily let you pick.
+const VIDEO_ATTACHMENT_LIMIT = 15 * 1024 * 1024;
 
 const ATTACHMENT_TEXT_LIMIT = 500_000;
 
@@ -2235,6 +2264,8 @@ function AttachmentChips({
               />
             ) : a.kind === "audio" ? (
               <FileAudio size={13} />
+            ) : a.kind === "video" ? (
+              <FileVideo size={13} />
             ) : (
               <FileText size={13} />
             )}
@@ -2402,25 +2433,42 @@ function Composer({
     setAttachments([]);
   };
 
+  useEffect(() => {
+    // File drops are handled at the window level so the file lands in the
+    // composer no matter where it is released (messages, sidebar, dock).
+    const hasFiles = (event: DragEvent) =>
+      Boolean(event.dataTransfer?.types.includes("Files"));
+    const over = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      setDragging(true);
+    };
+    const leave = (event: DragEvent) => {
+      if (!event.relatedTarget) setDragging(false);
+    };
+    const drop = (event: DragEvent) => {
+      if (!event.dataTransfer?.files?.length) return;
+      event.preventDefault();
+      setDragging(false);
+      void readAttachments(event.dataTransfer.files).then((next) => {
+        if (next.length > 0) {
+          setAttachments((previous) => [...previous, ...next]);
+        }
+      });
+    };
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("drop", drop);
+    };
+  }, []);
+
   return (
     <div
       className="relative shrink-0 border-t border-[var(--border)] bg-[var(--bg)] px-3 py-3"
-      onDragOver={(e) => {
-        if (e.dataTransfer.types.includes("Files")) {
-          e.preventDefault();
-          setDragging(true);
-        }
-      }}
-      onDragLeave={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setDragging(false);
-        }
-      }}
-      onDrop={(e) => {
-        e.preventDefault();
-        setDragging(false);
-        void addFiles(e.dataTransfer.files);
-      }}
     >
       {dragging && (
         <div className="pointer-events-none absolute inset-1 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-[var(--accent)] bg-[var(--accent-soft)] text-[12.5px] font-medium text-[var(--accent)]">
@@ -2540,7 +2588,7 @@ function Composer({
             type="file"
             multiple
             className="hidden"
-            accept="image/*,audio/*,text/*,.md,.markdown,.json,.csv,.log,.yml,.yaml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.cpp,.h,.sh,.ps1,.pdf,.docx,.odt,.xlsx,.xlsm,.pptx,.epub,.rtf"
+            accept={ATTACHMENT_ACCEPT}
             onChange={async (e) => {
               if (!e.target.files) return;
               await addFiles(e.target.files);

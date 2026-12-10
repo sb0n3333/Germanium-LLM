@@ -55,7 +55,7 @@ export type Model = {
 export type Attachment = {
   name: string;
   mime: string;
-  kind: "image" | "text" | "audio";
+  kind: "image" | "text" | "audio" | "video";
   data: string;
   format?: string;
   pages?: number;
