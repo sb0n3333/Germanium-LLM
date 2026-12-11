@@ -38,9 +38,11 @@ pub async fn complete(
             if let Some(max) = max_tokens {
                 body["max_tokens"] = json!(max);
             }
-            if reasoning_off {
-                crate::chat::disable_openai_reasoning(&mut body, base);
-            }
+            let choice = if reasoning_off {
+                Some(crate::chat::apply_reasoning_off(state, &mut body, base))
+            } else {
+                None
+            };
             let send = |body: Value| {
                 let mut request = state.client.post(&url).json(&body);
                 if let Some(key) = state::get_api_key(&provider.id) {
@@ -48,22 +50,30 @@ pub async fn complete(
                 }
                 async move { send_json(request).await }
             };
-            let value = match send(body.clone()).await {
-                Ok(value) => value,
-                // A gateway that does not understand the reasoning hint gets
-                // one retry without it instead of failing the whole run.
-                Err(error) if reasoning_off && error.starts_with("HTTP 400") => {
-                    let mut fallback = body.clone();
-                    if let Some(map) = fallback.as_object_mut() {
-                        map.remove("reasoning");
-                        map.remove("thinking");
-                        map.remove("enable_thinking");
-                        map.remove("reasoning_effort");
+            let mut outcome = send(body.clone()).await;
+            if let Some(choice) = choice {
+                // Walk the endpoint's other known switches before giving up: a
+                // gateway that does not understand this one answers HTTP 400.
+                for next in crate::chat::reasoning_off_fallbacks(
+                    &crate::chat::reasoning_off_candidates(base),
+                    choice,
+                ) {
+                    if !matches!(&outcome, Err(error) if error.starts_with("HTTP 400")) {
+                        break;
                     }
-                    send(fallback).await?
+                    let mut retry = body.clone();
+                    crate::chat::strip_reasoning_fields(&mut retry);
+                    next.apply(&mut retry);
+                    outcome = send(retry).await;
+                    if outcome.is_ok() {
+                        if let Ok(conn) = state.db.lock() {
+                            crate::chat::set_reasoning_off_choice(&conn, base, next);
+                        }
+                        break;
+                    }
                 }
-                Err(error) => return Err(error),
-            };
+            }
+            let value = outcome?;
             let choice = &value["choices"][0];
             let message = &choice["message"];
             let text = message["content"].as_str().unwrap_or("").trim().to_string();

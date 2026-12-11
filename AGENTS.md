@@ -119,6 +119,10 @@ Use this order:
 
 Tools are defined once (`tool_definitions`) and converted per provider. Tool approval and execution (`web_search`, `run_shell`, MCP) are shared.
 
+### Reasoning off
+
+OpenAI-compatible servers disagree on how thinking is disabled, so exactly one switch is sent per request (`ReasoningOff` in `chat.rs`). `reasoning_off_candidates` returns the order per endpoint: OpenRouter `reasoning.enabled=false`, DeepSeek `thinking.type=disabled`, DashScope `enable_thinking=false`, OpenAI `reasoning_effort=minimal`; local runtimes are keyed by port — Ollama 11434 `think=false`, LM Studio 1234 `reasoning_effort`, vLLM/llama.cpp 8000/8080 `chat_template_kwargs.enable_thinking=false`, SGLang 30000. Loopback, private ranges, `.local`/`.lan` names and runtime hostnames count as local; unknown gateways start with `reasoning_effort=none`. HTTP 400 falls through to the next switch, the accepted one is stored in `settings["reasoning.off.<host:port>"]`, and a 200 reply that still streams `reasoning_content` advances to the next switch for the following request. `ReasoningOff::Nothing` means the endpoint rejected every switch, so no field is sent. The same helper is used by `complete::complete`, the title generator and the summary path.
+
 ### Models
 
 - `kind`: functional bucket (`chat`, `image`, `other`).

@@ -2776,6 +2776,32 @@ impl StreamJob {
         );
     }
 
+    /// Put the reasoning control into an OpenAI-compatible request body. The
+    /// switch is remembered per endpoint, so each provider keeps its own.
+    fn apply_openai_reasoning(&self, body: &mut Value) {
+        match self.reasoning_effort.as_deref() {
+            Some("off") => match self.db.lock() {
+                Ok(conn) => disable_openai_reasoning_with(&conn, body, &self.base_url),
+                Err(_) => disable_openai_reasoning(body, &self.base_url),
+            },
+            Some(value) => body["reasoning_effort"] = json!(value),
+            None => {}
+        }
+    }
+
+    /// The endpoint accepted the switch but still streamed thinking. Move on to
+    /// the next known switch so the following request is actually quiet.
+    fn advance_reasoning_off(&self) {
+        let Ok(conn) = self.db.lock() else { return };
+        let candidates = reasoning_off_candidates(&self.base_url);
+        let current = reasoning_off_choice(&conn, &self.base_url);
+        if let Some(index) = candidates.iter().position(|candidate| *candidate == current) {
+            if let Some(next) = candidates.get(index + 1) {
+                set_reasoning_off_choice(&conn, &self.base_url, *next);
+            }
+        }
+    }
+
     fn emit_reasoning(&self, delta: &str) {
         if self.reasoning_effort.as_deref() == Some("off") {
             return;
@@ -4678,33 +4704,315 @@ fn gemini_thinking_budget(effort: &str) -> i64 {
     }
 }
 
-/// Ask an OpenAI-compatible endpoint to stop reasoning. Providers expose this
-/// under different names, so pick the best-known switch for each host and fall
-/// back to `reasoning_effort: "none"`.
-pub(crate) fn disable_openai_reasoning(body: &mut Value, base_url: &str) {
-    let host = base_url.to_ascii_lowercase();
-    if host.contains("openrouter.ai") {
-        body["reasoning"] = json!({ "enabled": false });
-    } else if host.contains("api.deepseek.com") {
-        body["thinking"] = json!({ "type": "disabled" });
-    } else if host.contains("dashscope") || host.contains("aliyuncs.com") {
-        body["enable_thinking"] = json!(false);
-    } else if host.contains("api.openai.com") || host.contains("openai.azure.com") {
-        // OpenAI rejects "none"; "minimal" is the lowest valid effort.
-        body["reasoning_effort"] = json!("minimal");
-    }
-    // Unknown and local hosts: send nothing. Broadcasting every known field
-    // makes strict gateways answer 400 on the first request of every message.
+/// How an OpenAI-compatible server is told to stop reasoning. Servers disagree
+/// on both the field name and the accepted value, so exactly one variant goes
+/// into a request: broadcasting all of them makes strict gateways answer 400.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReasoningOff {
+    /// vLLM, SGLang, llama.cpp and Qwen chat templates.
+    ChatTemplateKwargs,
+    /// DashScope, Qwen and several Chinese gateways.
+    EnableThinking,
+    /// OpenAI-style servers that accept "none" as an effort.
+    EffortNone,
+    /// OpenAI itself and servers that only know the lowest valid effort.
+    EffortMinimal,
+    /// Older llama.cpp builds and Ollama's native chat API.
+    ThinkFalse,
+    /// OpenRouter and compatible aggregators.
+    ReasoningDisabled,
+    /// DeepSeek and its clones.
+    ThinkingDisabled,
+    /// Nothing is sent: the endpoint rejected every known switch.
+    Nothing,
 }
 
-fn apply_openai_reasoning(body: &mut Value, effort: Option<&str>, base_url: &str) {
-    match effort {
-        Some("off") => disable_openai_reasoning(body, base_url),
-        Some(value) => {
-            body["reasoning_effort"] = json!(value);
+impl ReasoningOff {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::ChatTemplateKwargs => "chat_template_kwargs",
+            Self::EnableThinking => "enable_thinking",
+            Self::EffortNone => "reasoning_effort_none",
+            Self::EffortMinimal => "reasoning_effort_minimal",
+            Self::ThinkFalse => "think_false",
+            Self::ReasoningDisabled => "reasoning_disabled",
+            Self::ThinkingDisabled => "thinking_disabled",
+            Self::Nothing => "nothing",
         }
-        None => {}
     }
+
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim() {
+            "chat_template_kwargs" => Self::ChatTemplateKwargs,
+            "enable_thinking" => Self::EnableThinking,
+            "reasoning_effort_none" => Self::EffortNone,
+            "reasoning_effort_minimal" => Self::EffortMinimal,
+            "think_false" => Self::ThinkFalse,
+            "reasoning_disabled" => Self::ReasoningDisabled,
+            "thinking_disabled" => Self::ThinkingDisabled,
+            "nothing" => Self::Nothing,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn apply(self, body: &mut Value) {
+        match self {
+            Self::ChatTemplateKwargs => {
+                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            }
+            Self::EnableThinking => body["enable_thinking"] = json!(false),
+            Self::EffortNone => body["reasoning_effort"] = json!("none"),
+            Self::EffortMinimal => body["reasoning_effort"] = json!("minimal"),
+            Self::ThinkFalse => body["think"] = json!(false),
+            Self::ReasoningDisabled => body["reasoning"] = json!({ "enabled": false }),
+            Self::ThinkingDisabled => body["thinking"] = json!({ "type": "disabled" }),
+            Self::Nothing => {}
+        }
+    }
+}
+
+/// Remove every switch this module can set, so a retry starts from a clean body.
+pub(crate) fn strip_reasoning_fields(body: &mut Value) {
+    if let Some(map) = body.as_object_mut() {
+        for key in [
+            "reasoning_effort",
+            "reasoning",
+            "thinking",
+            "enable_thinking",
+            "chat_template_kwargs",
+            "think",
+        ] {
+            map.remove(key);
+        }
+    }
+}
+
+/// `host[:port]` of a base URL, lowercased, without the scheme or path.
+fn endpoint_host(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    rest.split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn host_name(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    host.split(':').next().unwrap_or(host)
+}
+
+fn host_port(host: &str) -> Option<u16> {
+    if host.starts_with('[') {
+        return host.split("]:").nth(1).and_then(|port| port.parse().ok());
+    }
+    let mut parts = host.rsplitn(2, ':');
+    let port = parts.next()?;
+    let rest = parts.next()?;
+    // A bare IPv6 literal has several colons and no port.
+    if rest.contains(':') {
+        return None;
+    }
+    port.parse().ok()
+}
+
+/// Local runtimes live on loopback, a private range or a `.local` name.
+fn host_is_local(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    let name = host_name(host);
+    if matches!(name, "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "host.docker.internal") {
+        return true;
+    }
+    if name.starts_with("127.")
+        || name.starts_with("10.")
+        || name.starts_with("192.168.")
+        || name.starts_with("169.254.")
+    {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix("172.") {
+        if let Some(octet) = rest.split('.').next().and_then(|part| part.parse::<u8>().ok()) {
+            if (16..=31).contains(&octet) {
+                return true;
+            }
+        }
+    }
+    if [".local", ".lan", ".internal", ".home", ".localhost"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        return true;
+    }
+    const RUNTIMES: [&str; 8] = [
+        "ollama",
+        "lmstudio",
+        "lm-studio",
+        "llamacpp",
+        "llama.cpp",
+        "vllm",
+        "sglang",
+        "localai",
+    ];
+    RUNTIMES.iter().any(|runtime| name.contains(runtime))
+}
+
+/// Switches to try for an endpoint, most likely first. Local runtimes are keyed
+/// by their usual port because they accept different flags; unknown remote
+/// gateways start with the OpenAI field and fall back through the rest.
+pub(crate) fn reasoning_off_candidates(base_url: &str) -> Vec<ReasoningOff> {
+    let host = endpoint_host(base_url);
+    if host.contains("openrouter.ai") {
+        return vec![
+            ReasoningOff::ReasoningDisabled,
+            ReasoningOff::EffortNone,
+            ReasoningOff::ChatTemplateKwargs,
+        ];
+    }
+    if host.contains("api.deepseek.com") {
+        return vec![ReasoningOff::ThinkingDisabled, ReasoningOff::EffortNone];
+    }
+    if host.contains("dashscope") || host.contains("aliyuncs.com") {
+        return vec![
+            ReasoningOff::EnableThinking,
+            ReasoningOff::ChatTemplateKwargs,
+            ReasoningOff::EffortNone,
+        ];
+    }
+    if host.contains("api.openai.com") || host.contains("openai.azure.com") {
+        return vec![ReasoningOff::EffortMinimal, ReasoningOff::EffortNone];
+    }
+    if host_is_local(&host) {
+        return match host_port(&host) {
+            // Ollama only understands `think` on its native API, and ignores
+            // effort values.
+            Some(11434) => vec![
+                ReasoningOff::ThinkFalse,
+                ReasoningOff::EffortNone,
+                ReasoningOff::ChatTemplateKwargs,
+            ],
+            // LM Studio follows the OpenAI shape.
+            Some(1234) => vec![
+                ReasoningOff::EffortNone,
+                ReasoningOff::EffortMinimal,
+                ReasoningOff::ChatTemplateKwargs,
+            ],
+            // vLLM, llama.cpp and most OpenAI-compatible servers.
+            Some(8000) | Some(8080) | Some(8001) | Some(8002) | Some(8100) => vec![
+                ReasoningOff::ChatTemplateKwargs,
+                ReasoningOff::EnableThinking,
+                ReasoningOff::ThinkFalse,
+                ReasoningOff::EffortNone,
+            ],
+            // SGLang.
+            Some(30000) => vec![
+                ReasoningOff::ChatTemplateKwargs,
+                ReasoningOff::EnableThinking,
+                ReasoningOff::EffortNone,
+            ],
+            _ => vec![
+                ReasoningOff::ChatTemplateKwargs,
+                ReasoningOff::EnableThinking,
+                ReasoningOff::EffortNone,
+                ReasoningOff::EffortMinimal,
+                ReasoningOff::ThinkFalse,
+                ReasoningOff::ThinkingDisabled,
+            ],
+        };
+    }
+    vec![
+        ReasoningOff::EffortNone,
+        ReasoningOff::EffortMinimal,
+        ReasoningOff::ChatTemplateKwargs,
+        ReasoningOff::EnableThinking,
+        ReasoningOff::ThinkingDisabled,
+    ]
+}
+
+/// The switch this endpoint already accepted, or the first candidate.
+pub(crate) fn reasoning_off_choice(conn: &rusqlite::Connection, base_url: &str) -> ReasoningOff {
+    let key = format!("reasoning.off.{}", endpoint_host(base_url));
+    db::get_setting(conn, &key)
+        .as_deref()
+        .and_then(ReasoningOff::parse)
+        .or_else(|| reasoning_off_candidates(base_url).first().copied())
+        .unwrap_or(ReasoningOff::EffortNone)
+}
+
+pub(crate) fn set_reasoning_off_choice(
+    conn: &rusqlite::Connection,
+    base_url: &str,
+    choice: ReasoningOff,
+) {
+    let key = format!("reasoning.off.{}", endpoint_host(base_url));
+    let _ = db::set_setting(conn, &key, choice.key());
+}
+
+/// Variants to try after the current one was rejected, ending with "send
+/// nothing" so an endpoint that understands none of them still works.
+pub(crate) fn reasoning_off_fallbacks(
+    candidates: &[ReasoningOff],
+    current: ReasoningOff,
+) -> Vec<ReasoningOff> {
+    let start = candidates
+        .iter()
+        .position(|candidate| *candidate == current)
+        .unwrap_or(0);
+    let mut order: Vec<ReasoningOff> = candidates.iter().skip(start + 1).copied().collect();
+    order.extend(
+        candidates
+            .iter()
+            .take(start)
+            .filter(|candidate| **candidate != ReasoningOff::Nothing)
+            .copied(),
+    );
+    order.push(ReasoningOff::Nothing);
+    order
+}
+
+/// Apply the reasoning-off switch without database access. Used where no
+/// settings handle is available; the first candidate of the endpoint is used.
+pub(crate) fn disable_openai_reasoning(body: &mut Value, base_url: &str) {
+    strip_reasoning_fields(body);
+    reasoning_off_candidates(base_url)
+        .first()
+        .copied()
+        .unwrap_or(ReasoningOff::EffortNone)
+        .apply(body);
+}
+
+/// Apply the switch this endpoint has already accepted.
+pub(crate) fn disable_openai_reasoning_with(
+    conn: &rusqlite::Connection,
+    body: &mut Value,
+    base_url: &str,
+) {
+    strip_reasoning_fields(body);
+    reasoning_off_choice(conn, base_url).apply(body);
+}
+
+/// Apply reasoning-off using the app database, returning the chosen variant.
+pub(crate) fn apply_reasoning_off(
+    state: &AppState,
+    body: &mut Value,
+    base_url: &str,
+) -> ReasoningOff {
+    strip_reasoning_fields(body);
+    let choice = match state.db.lock() {
+        Ok(conn) => reasoning_off_choice(&conn, base_url),
+        Err(_) => reasoning_off_candidates(base_url)
+            .first()
+            .copied()
+            .unwrap_or(ReasoningOff::EffortNone),
+    };
+    choice.apply(body);
+    choice
 }
 
 async fn finish_native(
@@ -5465,14 +5773,12 @@ async fn generate_smart_title(job: &StreamJob, assistant_reply: &str) {
     let generated = match job.provider_kind.as_str() {
         "openai" => {
             let url = format!("{}/chat/completions", job.base_url.trim().trim_end_matches('/'));
-            let body = json!({
+            let mut body = json!({
                 "model": job.model,
                 "messages": [{ "role": "user", "content": prompt }],
                 "max_tokens": 32,
-                "temperature": 0.3,
-                "thinking": { "type": "disabled" },
-                "reasoning_effort": "none"
             });
+            job.apply_openai_reasoning(&mut body);
             let mut req = job.client.post(&url).json(&body);
             if let Some(key) = job.api_key.as_ref() {
                 req = req.bearer_auth(key);
@@ -5629,7 +5935,7 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             "stream_options": { "include_usage": true },
             "messages": messages,
         });
-        apply_openai_reasoning(&mut body, job.reasoning_effort.as_deref(), &job.base_url);
+        job.apply_openai_reasoning(&mut body);
         if job.model.to_lowercase().contains("omni") {
             body["modalities"] = json!(["text"]);
         } else if job.output_modalities.iter().any(|item| item != "text") {
@@ -5639,42 +5945,16 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             body["tools"] = definitions.clone();
             body["tool_choice"] = json!("auto");
         }
-        let mut request = job.stream_client.post(&url).json(&body);
-        if let Some(key) = job.api_key.as_ref() {
-            request = request.bearer_auth(key);
-        }
-        let mut response = job.send_stream(request).await?;
+        let (mut response, mut sent) = send_openai_chat(job, &url, &body).await?;
         let mut status = response.status();
-        // Some OpenAI-compatible servers reject “none” as a reasoning value.
-        // When reasoning was explicitly disabled, retry once without the field
-        // rather than failing the whole request.
-        if status == reqwest::StatusCode::BAD_REQUEST
-            && job.reasoning_effort.as_deref() == Some("off")
-        {
-            let mut fallback = body.clone();
-            if let Some(map) = fallback.as_object_mut() {
-                map.remove("reasoning_effort");
-                map.remove("reasoning");
-                map.remove("thinking");
-            }
-            let mut retry = job.stream_client.post(&url).json(&fallback);
-            if let Some(key) = job.api_key.as_ref() {
-                retry = retry.bearer_auth(key);
-            }
-            if let Ok(next) = job.send_stream(retry).await {
-                response = next;
-                status = response.status();
-            }
-        }
         // Some servers advertise video and still reject the `video_url` part;
         // drop those parts once and keep a text note instead of failing.
         if status == reqwest::StatusCode::BAD_REQUEST {
             let (fallback_messages, removed) = strip_video_parts(&messages);
             if removed > 0 {
                 messages = fallback_messages;
-                let mut fallback = body.clone();
-                fallback["messages"] = json!(messages);
-                let mut retry = job.stream_client.post(&url).json(&fallback);
+                sent["messages"] = json!(messages);
+                let mut retry = job.stream_client.post(&url).json(&sent);
                 if let Some(key) = job.api_key.as_ref() {
                     retry = retry.bearer_auth(key);
                 }
@@ -5696,6 +5976,9 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
         let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
         let mut finished = false;
         let mut round_cancelled = false;
+        // The endpoint may accept the switch and think anyway; the next request
+        // then tries another switch for this host.
+        let mut saw_reasoning = false;
 
         loop {
             let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
@@ -5739,6 +6022,12 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
                         }
                         if let Some(text) = delta["reasoning_content"].as_str() {
                             thinking.push_str(text);
+                            if !text.is_empty() && !saw_reasoning {
+                                saw_reasoning = true;
+                                if job.reasoning_effort.as_deref() == Some("off") {
+                                    job.advance_reasoning_off();
+                                }
+                            }
                             job.emit_reasoning(text);
                         }
                         if let Some(list) = delta["tool_calls"].as_array() {
@@ -5905,6 +6194,53 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
     result
 }
 
+/// Post one chat request and, when reasoning must be off, walk through the
+/// other known switches of this endpoint before giving up. Returns the reply
+/// plus the body that produced it, so later retries reuse the accepted switch.
+async fn send_openai_chat(
+    job: &StreamJob,
+    url: &str,
+    body: &Value,
+) -> Result<(reqwest::Response, Value), String> {
+    let post = |body: Value| async move {
+        let mut request = job.stream_client.post(url).json(&body);
+        if let Some(key) = job.api_key.as_ref() {
+            request = request.bearer_auth(key);
+        }
+        job.send_stream(request).await
+    };
+
+    let mut last = (post(body.clone()).await?, body.clone());
+    if last.0.status() != reqwest::StatusCode::BAD_REQUEST
+        || job.reasoning_effort.as_deref() != Some("off")
+    {
+        return Ok(last);
+    }
+    let current = match job.db.lock() {
+        Ok(conn) => reasoning_off_choice(&conn, &job.base_url),
+        Err(_) => ReasoningOff::Nothing,
+    };
+    for next in reasoning_off_fallbacks(&reasoning_off_candidates(&job.base_url), current) {
+        let mut retry = body.clone();
+        strip_reasoning_fields(&mut retry);
+        next.apply(&mut retry);
+        let response = post(retry.clone()).await?;
+        let status = response.status();
+        last = (response, retry);
+        if status != reqwest::StatusCode::BAD_REQUEST {
+            if let Ok(conn) = job.db.lock() {
+                set_reasoning_off_choice(&conn, &job.base_url, next);
+            }
+            return Ok(last);
+        }
+    }
+    // Every known switch was rejected: stop sending hints to this endpoint.
+    if let Ok(conn) = job.db.lock() {
+        set_reasoning_off_choice(&conn, &job.base_url, ReasoningOff::Nothing);
+    }
+    Ok(last)
+}
+
 async fn run_agent(job: &StreamJob) -> Result<(), String> {
     if job.tool_mode == tools::ToolExecutionMode::Opencode {
         return run_opencode(job).await;
@@ -5937,7 +6273,7 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             "stream_options": { "include_usage": true },
             "messages": messages,
         });
-        apply_openai_reasoning(&mut body, job.reasoning_effort.as_deref(), &job.base_url);
+        job.apply_openai_reasoning(&mut body);
         if job.model.to_lowercase().contains("omni") {
             body["modalities"] = json!(["text"]);
         } else if job.output_modalities.iter().any(|item| item != "text") {
@@ -5951,31 +6287,8 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             body["tool_choice"] = json!("auto");
         }
 
-        let mut request = job.stream_client.post(&url).json(&body);
-        if let Some(key) = job.api_key.as_ref() {
-            request = request.bearer_auth(key);
-        }
-
-        let mut response = job.send_stream(request).await?;
-        let mut status = response.status();
-        if status == reqwest::StatusCode::BAD_REQUEST
-            && job.reasoning_effort.as_deref() == Some("off")
-        {
-            let mut fallback = body.clone();
-            if let Some(map) = fallback.as_object_mut() {
-                map.remove("reasoning_effort");
-                map.remove("reasoning");
-                map.remove("thinking");
-            }
-            let mut retry = job.stream_client.post(&url).json(&fallback);
-            if let Some(key) = job.api_key.as_ref() {
-                retry = retry.bearer_auth(key);
-            }
-            if let Ok(next) = job.send_stream(retry).await {
-                response = next;
-                status = response.status();
-            }
-        }
+        let (response, _sent) = send_openai_chat(job, &url, &body).await?;
+        let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             return Err(provider_error(status, &body));
@@ -5988,6 +6301,9 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
         let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
         let mut finished = false;
         let mut round_cancelled = false;
+        // The endpoint may accept the switch and think anyway; the next request
+        // then tries another switch for this host.
+        let mut saw_reasoning = false;
 
         loop {
             let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
@@ -6046,6 +6362,12 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
                         if let Some(part) = reasoning {
                             if !part.is_empty() {
                                 thinking.push_str(part);
+                                if !saw_reasoning {
+                                    saw_reasoning = true;
+                                    if job.reasoning_effort.as_deref() == Some("off") {
+                                        job.advance_reasoning_off();
+                                    }
+                                }
                                 job.mark_first_token();
                                 job.emit_reasoning(part);
                             }
