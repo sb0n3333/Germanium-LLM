@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Germanium",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "identifier": "com.sb0n3.germanium",
   "build": {
     "beforeDevCommand": "npm run dev",

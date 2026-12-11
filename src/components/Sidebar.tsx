@@ -45,7 +45,9 @@ export function Sidebar() {
   const conversations = useStore((s) => s.conversations);
   const folders = useStore((s) => s.folders);
   const activeId = useStore((s) => s.activeId);
-  const streaming = useStore((s) => s.streaming);
+  const streamingConversationId = useStore(
+    (s) => s.streaming?.conversationId ?? null,
+  );
   const selectConversation = useStore((s) => s.selectConversation);
   const newConversation = useStore((s) => s.newConversation);
   const removeConversation = useStore((s) => s.removeConversation);
@@ -187,7 +189,7 @@ export function Sidebar() {
         {c.pinned && (
           <Pin size={11} className="shrink-0 text-[var(--accent)]" />
         )}
-        {streaming?.conversationId === c.id && (
+        {streamingConversationId === c.id && (
           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
         )}
         <button

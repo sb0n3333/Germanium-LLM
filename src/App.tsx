@@ -465,21 +465,49 @@ export default function App() {
     const unlisten: UnlistenFn[] = [];
     let cancelled = false;
 
+    // Tokens arrive dozens of times per second. Rendering on every one of them
+    // re-parses the growing markdown and starves clicks (stop, new chat), so
+    // the store is updated at most every 40 ms instead.
+    const pendingStream = new Map<
+      string,
+      { text: string; reasoning: string }
+    >();
+    let streamTimer = 0;
+    const flushStream = () => {
+      streamTimer = 0;
+      const store = useStore.getState();
+      const batch = [...pendingStream];
+      pendingStream.clear();
+      for (const [requestId, chunk] of batch) {
+        if (chunk.reasoning) store.appendReasoning(requestId, chunk.reasoning);
+        if (chunk.text) store.appendDelta(requestId, chunk.text);
+      }
+    };
+    const queueStream = (
+      requestId: string,
+      kind: "text" | "reasoning",
+      value: string,
+    ) => {
+      const entry = pendingStream.get(requestId) ?? {
+        text: "",
+        reasoning: "",
+      };
+      entry[kind] += value;
+      pendingStream.set(requestId, entry);
+      if (!streamTimer) streamTimer = window.setTimeout(flushStream, 40);
+    };
+
     const attach = async () => {
       // Register one by one: a single rejection must not drop the listeners
       // that already registered (they would never be removed on unmount).
       const handlers: (() => Promise<UnlistenFn>)[] = [
         () =>
           listen<DeltaPayload>("chat://delta", (e) =>
-            useStore
-              .getState()
-              .appendDelta(e.payload.requestId, e.payload.delta),
+            queueStream(e.payload.requestId, "text", e.payload.delta),
           ),
         () =>
           listen<ReasoningPayload>("chat://reasoning", (e) =>
-            useStore
-              .getState()
-              .appendReasoning(e.payload.requestId, e.payload.delta),
+            queueStream(e.payload.requestId, "reasoning", e.payload.delta),
           ),
         () =>
           listen<ToolRequestPayload>("chat://tool-request", (e) =>
@@ -494,25 +522,25 @@ export default function App() {
             useStore.getState().addToolStep(e.payload),
           ),
         () =>
-          listen<DonePayload>("chat://done", (e) =>
+          listen<DonePayload>("chat://done", (e) => {
+            flushStream();
             useStore
               .getState()
               .finishStream(
                 e.payload.requestId,
                 e.payload.message,
                 e.payload.cancelled,
-              ),
-          ),
+              );
+          }),
         () =>
           listen<PhasePayload>("chat://phase", (e) =>
             useStore.getState().setPhase(e.payload.requestId, e.payload.phase),
           ),
         () =>
-          listen<ErrorPayload>("chat://error", (e) =>
-            useStore
-              .getState()
-              .failStream(e.payload.requestId, e.payload.error),
-          ),
+          listen<ErrorPayload>("chat://error", (e) => {
+            flushStream();
+            useStore.getState().failStream(e.payload.requestId, e.payload.error);
+          }),
         () =>
           listen<BackgroundPayload>("chat://background", (e) => {
             const store = useStore.getState();
@@ -569,6 +597,7 @@ export default function App() {
     );
     return () => {
       cancelled = true;
+      if (streamTimer) window.clearTimeout(streamTimer);
       unlisten.forEach((f) => f());
     };
   }, []);

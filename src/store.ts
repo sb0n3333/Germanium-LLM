@@ -1112,13 +1112,11 @@ export const useStore = create<Store>((set, get) => ({
     const {
       providers,
       models,
-      streaming,
       chatDefault,
       defaultProvider,
       modelRoles,
       assistants,
     } = get();
-    if (streaming) return;
     try {
       let providerId: string | null = null;
       let model: string | null = null;

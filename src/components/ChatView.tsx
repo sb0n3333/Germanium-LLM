@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   BookOpen,
@@ -55,58 +55,6 @@ import {
 } from "./RightPanel";
 import { Button, cx, IconButton, Select, Textarea } from "./ui";
 import { VendorLogo } from "./VendorLogo";
-
-function useSmoothWords(target: string, active: boolean): string {
-  const [shown, setShown] = useState(target);
-  const shownRef = useRef(target);
-  const lastTickRef = useRef(0);
-
-  useEffect(() => {
-    if (!active) {
-      shownRef.current = target;
-      setShown(target);
-      return;
-    }
-    if (target.length < shownRef.current.length) {
-      shownRef.current = target;
-      setShown(target);
-      return;
-    }
-
-    let raf = 0;
-    const step = (now: number) => {
-      const cur = shownRef.current;
-      if (cur.length < target.length) {
-        const remaining = target.length - cur.length;
-        // Если накопилось много текста — ускоряемся, иначе печатаем плавно по одному слову каждые ~28 мс
-        const interval = remaining > 180 ? 12 : 28;
-        if (now - lastTickRef.current >= interval) {
-          lastTickRef.current = now;
-          let nextIdx = cur.length + 1;
-          if (remaining > 250) {
-            nextIdx = cur.length + Math.ceil(remaining / 10);
-          } else {
-            // Ищем конец следующего слова (пробел или перенос строки)
-            while (nextIdx < target.length && !/\s/.test(target[nextIdx])) {
-              nextIdx++;
-            }
-            while (nextIdx < target.length && /\s/.test(target[nextIdx])) {
-              nextIdx++;
-            }
-          }
-          const next = target.slice(0, nextIdx);
-          shownRef.current = next;
-          setShown(next);
-        }
-        raf = window.requestAnimationFrame(step);
-      }
-    };
-    raf = window.requestAnimationFrame(step);
-    return () => window.cancelAnimationFrame(raf);
-  }, [target, active]);
-
-  return active ? shown : target;
-}
 
 const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high"] as const;
 
@@ -173,23 +121,26 @@ export function ChatView() {
   const expandUpRef = useRef(false);
   const prevHeightRef = useRef(0);
 
-  const windowStart = Math.min(windowRange.start, messages.length);
-  const windowEnd = Math.max(
-    windowStart,
-    Math.min(windowRange.end || messages.length, messages.length),
-  );
+  // A range of {0, 0} means "follow the tail": the window is the last page of
+  // the history. It has to be resolved during render, not in an effect:
+  // `selectConversation` clears the message list first and fills it afterwards,
+  // so an effect would lock in the empty length and mount the whole chat.
+  const windowStart =
+    windowRange.end === 0
+      ? Math.max(0, messages.length - WINDOW_PAGE)
+      : Math.min(windowRange.start, messages.length);
+  const windowEnd =
+    windowRange.end === 0
+      ? messages.length
+      : Math.max(windowStart, Math.min(windowRange.end, messages.length));
   const windowMessages = messages.slice(windowStart, windowEnd);
 
   useEffect(() => {
-    setWindowRange({
-      start: Math.max(0, messages.length - WINDOW_PAGE),
-      end: messages.length,
-    });
+    setWindowRange({ start: 0, end: 0 });
   }, [active?.id]);
 
   useEffect(() => {
     setWindowRange((range) => {
-      if (messages.length === 0) return { start: 0, end: 0 };
       if (range.end === 0) return range;
       if (stickRef.current && messages.length > range.end) {
         return { ...range, end: messages.length };
@@ -199,41 +150,38 @@ export function ChatView() {
   }, [messages.length]);
 
   // Compensate the scroll position when older messages mount above the
-  // viewport, otherwise the text jumps under the cursor.
+  // viewport, otherwise the text jumps under the cursor. Reading scrollHeight
+  // on every render would force a layout per streamed token, so it only runs
+  // for the one render that actually expanded the window.
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (!el) return;
-    if (expandUpRef.current) {
-      expandUpRef.current = false;
-      el.scrollTop += el.scrollHeight - prevHeightRef.current;
-    }
-    prevHeightRef.current = el.scrollHeight;
+    if (!el || !expandUpRef.current) return;
+    expandUpRef.current = false;
+    el.scrollTop += el.scrollHeight - prevHeightRef.current;
   });
 
   const loadOlder = () => {
     const el = scrollRef.current;
-    setWindowRange((range) => {
-      if (range.start <= 0) return range;
-      if (el) prevHeightRef.current = el.scrollHeight;
-      expandUpRef.current = true;
-      return { ...range, start: Math.max(0, range.start - WINDOW_PAGE) };
+    if (windowStart <= 0) return;
+    if (el) prevHeightRef.current = el.scrollHeight;
+    expandUpRef.current = true;
+    setWindowRange({
+      start: Math.max(0, windowStart - WINDOW_PAGE),
+      end: windowEnd,
     });
   };
 
   const extendNewer = () => {
-    setWindowRange((range) =>
-      range.end >= messages.length
-        ? range
-        : { ...range, end: Math.min(messages.length, range.end + WINDOW_PAGE) },
-    );
+    if (windowEnd >= messages.length) return;
+    setWindowRange({
+      start: windowStart,
+      end: Math.min(messages.length, windowEnd + WINDOW_PAGE),
+    });
   };
 
   const trimNewer = () => {
-    setWindowRange((range) =>
-      range.end - range.start <= WINDOW_SPAN
-        ? range
-        : { ...range, end: range.start + WINDOW_SPAN },
-    );
+    if (windowEnd - windowStart <= WINDOW_SPAN) return;
+    setWindowRange({ start: windowStart, end: windowStart + WINDOW_SPAN });
   };
 
   useEffect(() => {
@@ -1651,7 +1599,10 @@ function BubbleInner({
   const editFileRef = useRef<HTMLInputElement>(null);
 
   const actualRole = message?.role ?? role ?? "assistant";
-  const rawContent = message?.content ?? content ?? ""; const actualContent = useSmoothWords(rawContent, streaming);
+  const rawContent = message?.content ?? content ?? "";
+  // Streaming text arrives many times per second; deferring the markdown parse
+  // keeps clicks (stop, new chat) responsive while a long answer is printed.
+  const actualContent = useDeferredValue(rawContent);
   const actualThinking = message?.thinking ?? thinking ?? null;
   const actualAttachments = message?.attachments ?? attachments ?? [];
   const actualSteps = steps ?? message?.steps ?? [];

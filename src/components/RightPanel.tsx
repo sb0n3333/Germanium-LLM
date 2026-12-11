@@ -316,7 +316,9 @@ export function DockShell({
 }
 
 function previewText(content: string): string {
-  return content.replace(/\s+/g, " ").trim().slice(0, 220);
+  // Normalising a multi-megabyte message on every render is pointless: only
+  // the first line or two can ever be shown.
+  return content.slice(0, 800).replace(/\s+/g, " ").trim().slice(0, 220);
 }
 
 function timeLabel(timestamp: number): string {
@@ -353,6 +355,16 @@ export function MessagesPanel() {
       );
     });
   }, [messages, query]);
+
+  // Previews are derived from the messages only; streaming tokens must not
+  // re-normalise every message several times per second.
+  const previews = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const message of messages) {
+      map.set(message.id, previewText(message.content));
+    }
+    return map;
+  }, [messages]);
 
   const streamingHere = streaming?.conversationId === activeId;
 
@@ -427,7 +439,7 @@ export function MessagesPanel() {
                   </span>
                 )}
                 <span className="mt-0.5 line-clamp-2 block text-[11.5px] leading-snug text-[var(--text-muted)]">
-                  {previewText(message.content) || t("messages.empty")}
+                  {previews.get(message.id) || t("messages.empty")}
                 </span>
               </span>
             </button>
