@@ -2789,19 +2789,6 @@ impl StreamJob {
         }
     }
 
-    /// The endpoint accepted the switch but still streamed thinking. Move on to
-    /// the next known switch so the following request is actually quiet.
-    fn advance_reasoning_off(&self) {
-        let Ok(conn) = self.db.lock() else { return };
-        let candidates = reasoning_off_candidates(&self.base_url);
-        let current = reasoning_off_choice(&conn, &self.base_url);
-        if let Some(index) = candidates.iter().position(|candidate| *candidate == current) {
-            if let Some(next) = candidates.get(index + 1) {
-                set_reasoning_off_choice(&conn, &self.base_url, *next);
-            }
-        }
-    }
-
     fn emit_reasoning(&self, delta: &str) {
         if self.reasoning_effort.as_deref() == Some("off") {
             return;
@@ -4755,6 +4742,33 @@ impl ReasoningOff {
         })
     }
 
+    /// The switch already present in a request body, if any.
+    fn from_body(body: &Value) -> Option<Self> {
+        if let Some(effort) = body.get("reasoning_effort").and_then(Value::as_str) {
+            return Some(if effort.eq_ignore_ascii_case("none") {
+                Self::EffortNone
+            } else {
+                Self::EffortMinimal
+            });
+        }
+        if body.get("chat_template_kwargs").is_some() {
+            return Some(Self::ChatTemplateKwargs);
+        }
+        if body.get("think").is_some() {
+            return Some(Self::ThinkFalse);
+        }
+        if body.get("enable_thinking").is_some() {
+            return Some(Self::EnableThinking);
+        }
+        if body.get("thinking").is_some() {
+            return Some(Self::ThinkingDisabled);
+        }
+        if body.get("reasoning").is_some() {
+            return Some(Self::ReasoningDisabled);
+        }
+        None
+    }
+
     pub(crate) fn apply(self, body: &mut Value) {
         match self {
             Self::ChatTemplateKwargs => {
@@ -4863,76 +4877,88 @@ fn host_is_local(host: &str) -> bool {
     RUNTIMES.iter().any(|runtime| name.contains(runtime))
 }
 
+/// One order for every OpenAI-compatible endpoint: the field that most servers
+/// understand first, the vendor-specific shapes last. Endpoints known to prefer
+/// a vendor field only move their own variant to the front; the rest of the
+/// list stays the same, so a switch the server ignores is followed by the next
+/// one instead of a dead end.
+const UNIVERSAL_REASONING_OFF: [ReasoningOff; 7] = [
+    ReasoningOff::EffortNone,
+    ReasoningOff::EffortMinimal,
+    ReasoningOff::ChatTemplateKwargs,
+    ReasoningOff::ThinkFalse,
+    ReasoningOff::EnableThinking,
+    ReasoningOff::ThinkingDisabled,
+    ReasoningOff::ReasoningDisabled,
+];
+
+fn reasoning_off_order(first: &[ReasoningOff]) -> Vec<ReasoningOff> {
+    let mut order = first.to_vec();
+    for candidate in UNIVERSAL_REASONING_OFF {
+        if !order.contains(&candidate) {
+            order.push(candidate);
+        }
+    }
+    order
+}
+
 /// Switches to try for an endpoint, most likely first. Local runtimes are keyed
-/// by their usual port because they accept different flags; unknown remote
-/// gateways start with the OpenAI field and fall back through the rest.
+/// by their usual port because their flags differ; everything else starts with
+/// the OpenAI effort field, which ProxyAPI and most gateways normalise for the
+/// vendor behind them.
 pub(crate) fn reasoning_off_candidates(base_url: &str) -> Vec<ReasoningOff> {
     let host = endpoint_host(base_url);
     if host.contains("openrouter.ai") {
-        return vec![
-            ReasoningOff::ReasoningDisabled,
-            ReasoningOff::EffortNone,
-            ReasoningOff::ChatTemplateKwargs,
-        ];
+        return reasoning_off_order(&[ReasoningOff::ReasoningDisabled]);
     }
     if host.contains("api.deepseek.com") {
-        return vec![ReasoningOff::ThinkingDisabled, ReasoningOff::EffortNone];
+        return reasoning_off_order(&[ReasoningOff::ThinkingDisabled]);
     }
     if host.contains("dashscope") || host.contains("aliyuncs.com") {
-        return vec![
-            ReasoningOff::EnableThinking,
-            ReasoningOff::ChatTemplateKwargs,
-            ReasoningOff::EffortNone,
-        ];
+        return reasoning_off_order(&[ReasoningOff::ChatTemplateKwargs, ReasoningOff::EnableThinking]);
     }
     if host.contains("api.openai.com") || host.contains("openai.azure.com") {
-        return vec![ReasoningOff::EffortMinimal, ReasoningOff::EffortNone];
+        return reasoning_off_order(&[ReasoningOff::EffortMinimal]);
     }
     if host_is_local(&host) {
         return match host_port(&host) {
-            // Ollama only understands `think` on its native API, and ignores
-            // effort values.
-            Some(11434) => vec![
-                ReasoningOff::ThinkFalse,
-                ReasoningOff::EffortNone,
-                ReasoningOff::ChatTemplateKwargs,
-            ],
+            // Ollama: the native toggle is `think`, effort names are listed
+            // under its OpenAI compatibility aliases.
+            Some(11434) => reasoning_off_order(&[ReasoningOff::ThinkFalse]),
             // LM Studio follows the OpenAI shape.
-            Some(1234) => vec![
+            Some(1234) => reasoning_off_order(&[
                 ReasoningOff::EffortNone,
                 ReasoningOff::EffortMinimal,
-                ReasoningOff::ChatTemplateKwargs,
-            ],
+            ]),
             // vLLM, llama.cpp and most OpenAI-compatible servers.
-            Some(8000) | Some(8080) | Some(8001) | Some(8002) | Some(8100) => vec![
-                ReasoningOff::ChatTemplateKwargs,
-                ReasoningOff::EnableThinking,
-                ReasoningOff::ThinkFalse,
-                ReasoningOff::EffortNone,
-            ],
+            Some(8000) | Some(8080) | Some(8001) | Some(8002) | Some(8100) => {
+                reasoning_off_order(&[
+                    ReasoningOff::ChatTemplateKwargs,
+                    ReasoningOff::EnableThinking,
+                ])
+            }
             // SGLang.
-            Some(30000) => vec![
+            Some(30000) => reasoning_off_order(&[
                 ReasoningOff::ChatTemplateKwargs,
                 ReasoningOff::EnableThinking,
-                ReasoningOff::EffortNone,
-            ],
-            _ => vec![
-                ReasoningOff::ChatTemplateKwargs,
-                ReasoningOff::EnableThinking,
-                ReasoningOff::EffortNone,
-                ReasoningOff::EffortMinimal,
-                ReasoningOff::ThinkFalse,
-                ReasoningOff::ThinkingDisabled,
-            ],
+            ]),
+            _ => UNIVERSAL_REASONING_OFF.to_vec(),
         };
     }
-    vec![
-        ReasoningOff::EffortNone,
-        ReasoningOff::EffortMinimal,
-        ReasoningOff::ChatTemplateKwargs,
-        ReasoningOff::EnableThinking,
-        ReasoningOff::ThinkingDisabled,
-    ]
+    UNIVERSAL_REASONING_OFF.to_vec()
+}
+
+/// When a server accepts the switch but still streams thinking, the next known
+/// switch replaces it and the round is replayed in place.
+fn replay_with_next_switch(job: &StreamJob, sent: &Value) -> Option<Value> {
+    let used = ReasoningOff::from_body(sent)?;
+    let candidates = reasoning_off_candidates(&job.base_url);
+    let index = candidates.iter().position(|candidate| *candidate == used)?;
+    let next = *candidates.get(index + 1)?;
+    let mut retry = sent.clone();
+    strip_reasoning_fields(&mut retry);
+    next.apply(&mut retry);
+    Some(retry)
 }
 
 /// The switch this endpoint already accepted, or the first candidate.
@@ -5945,110 +5971,140 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             body["tools"] = definitions.clone();
             body["tool_choice"] = json!("auto");
         }
-        let (mut response, mut sent) = send_openai_chat(job, &url, &body).await?;
-        let mut status = response.status();
-        // Some servers advertise video and still reject the `video_url` part;
-        // drop those parts once and keep a text note instead of failing.
-        if status == reqwest::StatusCode::BAD_REQUEST {
-            let (fallback_messages, removed) = strip_video_parts(&messages);
-            if removed > 0 {
-                messages = fallback_messages;
-                sent["messages"] = json!(messages);
-                let mut retry = job.stream_client.post(&url).json(&sent);
-                if let Some(key) = job.api_key.as_ref() {
-                    retry = retry.bearer_auth(key);
-                }
-                if let Ok(next) = job.send_stream(retry).await {
-                    response = next;
-                    status = response.status();
-                }
-            }
-        }
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(provider_error(status, &text));
-        }
-
-        let mut stream = response.bytes_stream();
-        let mut decoder = crate::sse::SseDecoder::new();
         let mut content = String::new();
         let mut thinking = String::new();
         let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
-        let mut finished = false;
-        let mut round_cancelled = false;
-        // The endpoint may accept the switch and think anyway; the next request
-        // then tries another switch for this host.
-        let mut saw_reasoning = false;
+        // A server may accept the switch and think anyway. Nothing visible has
+        // been streamed yet, so the round is replayed with the next switch of
+        // the same endpoint, at most twice.
+        let mut replays = 0u32;
+        let mut round_cancelled;
+        let mut sent;
+        'attempt: loop {
+            let saved_input = usage_input;
+            let saved_output = usage_output;
+            content.clear();
+            thinking.clear();
+            calls.clear();
+            round_cancelled = false;
+            let mut finished = false;
+            let mut saw_reasoning = false;
 
-        loop {
-            let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => break,
-                Err(_) => {
-                    if job.cancel.load(Ordering::SeqCst) {
-                        round_cancelled = true;
-                        break;
+            let (mut response, accepted) = send_openai_chat(job, &url, &body).await?;
+            sent = accepted;
+            let mut status = response.status();
+            // Some servers advertise video and still reject the `video_url` part;
+            // drop those parts once and keep a text note instead of failing.
+            if status == reqwest::StatusCode::BAD_REQUEST {
+                let (fallback_messages, removed) = strip_video_parts(&messages);
+                if removed > 0 {
+                    messages = fallback_messages;
+                    sent["messages"] = json!(messages);
+                    let mut retry = job.stream_client.post(&url).json(&sent);
+                    if let Some(key) = job.api_key.as_ref() {
+                        retry = retry.bearer_auth(key);
                     }
-                    return Err("stream stalled while waiting for provider data".to_string());
+                    if let Ok(next) = job.send_stream(retry).await {
+                        response = next;
+                        status = response.status();
+                    }
                 }
-            };
-            if job.cancel.load(Ordering::SeqCst) {
-                round_cancelled = true;
-                break;
             }
-            let chunk = chunk.map_err(|e| e.to_string())?;
-            for event in decoder.push(&chunk)? {
-                for line in event.lines() {
-                    let Some(data) = line.trim().strip_prefix("data:") else { continue };
-                    let data = data.trim();
-                    if data == "[DONE]" {
-                        finished = true;
-                        break;
+            if !status.is_success() {
+                let text = response.text().await.unwrap_or_default();
+                return Err(provider_error(status, &text));
+            }
+
+            let mut stream = response.bytes_stream();
+            let mut decoder = crate::sse::SseDecoder::new();
+
+            loop {
+                let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if job.cancel.load(Ordering::SeqCst) {
+                            round_cancelled = true;
+                            break;
+                        }
+                        return Err("stream stalled while waiting for provider data".to_string());
                     }
-                    if let Ok(value) = serde_json::from_str::<Value>(data) {
-                        if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
-                            if let Some(v) = usage["prompt_tokens"].as_i64() { usage_input = usage_input.max(v); }
-                            if let Some(v) = usage["completion_tokens"].as_i64() { usage_output = usage_output.max(v); }
+                };
+                if job.cancel.load(Ordering::SeqCst) {
+                    round_cancelled = true;
+                    break;
+                }
+                let chunk = chunk.map_err(|e| e.to_string())?;
+                for event in decoder.push(&chunk)? {
+                    for line in event.lines() {
+                        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+                        let data = data.trim();
+                        if data == "[DONE]" {
+                            finished = true;
+                            break;
                         }
-                        let choices = value["choices"].as_array();
-                        let Some(delta) = choices.and_then(|c| c.first()).map(|c| &c["delta"]) else { continue };
-                        if let Some(text) = delta["content"].as_str() {
-                            if !text.is_empty() {
-                                content.push_str(text);
-                                job.mark_first_token();
-                                job.mark_reasoning_done();
-                                job.emit_delta(text);
+                        if let Ok(value) = serde_json::from_str::<Value>(data) {
+                            if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+                                if let Some(v) = usage["prompt_tokens"].as_i64() { usage_input = usage_input.max(v); }
+                                if let Some(v) = usage["completion_tokens"].as_i64() { usage_output = usage_output.max(v); }
                             }
-                        }
-                        if let Some(text) = delta["reasoning_content"].as_str() {
-                            thinking.push_str(text);
-                            if !text.is_empty() && !saw_reasoning {
-                                saw_reasoning = true;
-                                if job.reasoning_effort.as_deref() == Some("off") {
-                                    job.advance_reasoning_off();
+                            let choices = value["choices"].as_array();
+                            let Some(delta) = choices.and_then(|c| c.first()).map(|c| &c["delta"]) else { continue };
+                            if let Some(text) = delta["content"].as_str() {
+                                if !text.is_empty() {
+                                    content.push_str(text);
+                                    job.mark_first_token();
+                                    job.mark_reasoning_done();
+                                    job.emit_delta(text);
                                 }
                             }
-                            job.emit_reasoning(text);
-                        }
-                        if let Some(list) = delta["tool_calls"].as_array() {
-                            for call in list {
-                                let index = call["index"].as_u64().unwrap_or(0) as usize;
-                                let entry = calls.entry(index).or_insert_with(|| ToolCallAccum {
-                                    id: String::new(), name: String::new(), arguments: String::new(),
-                                });
-                                if let Some(id) = call["id"].as_str() { entry.id = id.to_string(); }
-                                if let Some(name) = call["function"]["name"].as_str() { entry.name = name.to_string(); }
-                                if let Some(args) = call["function"]["arguments"].as_str() { entry.arguments.push_str(args); }
+                            // vLLM renamed the field to `reasoning`; older
+                            // servers and most gateways still send `reasoning_content`.
+                            let reasoning = delta["reasoning_content"]
+                                .as_str()
+                                .or_else(|| delta["reasoning"].as_str());
+                            if let Some(text) = reasoning.filter(|text| !text.is_empty()) {
+                                thinking.push_str(text);
+                                saw_reasoning = true;
+                                job.emit_reasoning(text);
+                            }
+                            if let Some(list) = delta["tool_calls"].as_array() {
+                                for call in list {
+                                    let index = call["index"].as_u64().unwrap_or(0) as usize;
+                                    let entry = calls.entry(index).or_insert_with(|| ToolCallAccum {
+                                        id: String::new(), name: String::new(), arguments: String::new(),
+                                    });
+                                    if let Some(id) = call["id"].as_str() { entry.id = id.to_string(); }
+                                    if let Some(name) = call["function"]["name"].as_str() { entry.name = name.to_string(); }
+                                    if let Some(args) = call["function"]["arguments"].as_str() { entry.arguments.push_str(args); }
+                                }
+                            }
+                            if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
+                                if reason == "stop" || reason == "tool_calls" { finished = true; }
                             }
                         }
-                        if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
-                            if reason == "stop" || reason == "tool_calls" { finished = true; }
-                        }
                     }
+                    if finished { break; }
                 }
                 if finished { break; }
             }
-            if finished { break; }
+
+            if job.reasoning_effort.as_deref() == Some("off")
+                && saw_reasoning
+                && content.is_empty()
+                && calls.is_empty()
+                && !round_cancelled
+                && replays < 2
+            {
+                if let Some(next_body) = replay_with_next_switch(job, &sent) {
+                    replays += 1;
+                    usage_input = saved_input;
+                    usage_output = saved_output;
+                    body = next_body;
+                    continue 'attempt;
+                }
+            }
+            break;
         }
         if round_cancelled {
             cancelled = true;
@@ -6216,11 +6272,31 @@ async fn send_openai_chat(
     {
         return Ok(last);
     }
-    let current = match job.db.lock() {
+    let stored = match job.db.lock() {
         Ok(conn) => reasoning_off_choice(&conn, &job.base_url),
         Err(_) => ReasoningOff::Nothing,
     };
-    for next in reasoning_off_fallbacks(&reasoning_off_candidates(&job.base_url), current) {
+    let candidates = reasoning_off_candidates(&job.base_url);
+    let used = ReasoningOff::from_body(body);
+    // A replay can send a switch this endpoint rejects. Go back to the one it
+    // already accepted first, so one failed replay cannot mark the whole
+    // endpoint as unconfigurable.
+    let retries: Vec<ReasoningOff> = match used.filter(|used| *used != stored) {
+        Some(used) => {
+            let mut retries = Vec::new();
+            if stored != ReasoningOff::Nothing {
+                retries.push(stored);
+            }
+            retries.extend(
+                reasoning_off_fallbacks(&candidates, used)
+                    .into_iter()
+                    .filter(|next| *next != stored),
+            );
+            retries
+        }
+        None => reasoning_off_fallbacks(&candidates, used.unwrap_or(stored)),
+    };
+    for next in retries {
         let mut retry = body.clone();
         strip_reasoning_fields(&mut retry);
         next.apply(&mut retry);
@@ -6287,120 +6363,145 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             body["tool_choice"] = json!("auto");
         }
 
-        let (response, _sent) = send_openai_chat(job, &url, &body).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(provider_error(status, &body));
-        }
-
-        let mut stream = response.bytes_stream();
-        let mut decoder = crate::sse::SseDecoder::new();
         let mut content = String::new();
         let mut thinking = String::new();
         let mut calls: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
-        let mut finished = false;
-        let mut round_cancelled = false;
-        // The endpoint may accept the switch and think anyway; the next request
-        // then tries another switch for this host.
-        let mut saw_reasoning = false;
+        // A server may accept the switch and think anyway. Nothing visible has
+        // been streamed yet, so the round is replayed with the next switch of
+        // the same endpoint, at most twice.
+        let mut replays = 0u32;
+        let mut round_cancelled;
+        let mut sent;
+        'attempt: loop {
+            let saved_input = usage_input;
+            let saved_output = usage_output;
+            content.clear();
+            thinking.clear();
+            calls.clear();
+            round_cancelled = false;
+            let mut finished = false;
+            let mut saw_reasoning = false;
 
-        loop {
-            let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => break,
-                Err(_) => {
-                    if job.cancel.load(Ordering::SeqCst) {
-                        round_cancelled = true;
-                        break;
-                    }
-                    return Err("stream stalled while waiting for provider data".to_string());
-                }
-            };
-            if job.cancel.load(Ordering::SeqCst) {
-                round_cancelled = true;
-                break;
+            let (response, accepted) = send_openai_chat(job, &url, &body).await?;
+            sent = accepted;
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                return Err(provider_error(status, &body));
             }
-            let chunk = chunk.map_err(|e| e.to_string())?;
-            for event in decoder.push(&chunk)? {
 
-                for line in event.lines() {
-                    let line = line.trim();
-                    let Some(data) = line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    let data = data.trim();
-                    if data.is_empty() {
-                        continue;
-                    }
-                    if data == "[DONE]" {
-                        finished = true;
-                        break;
-                    }
-                    if let Ok(value) = serde_json::from_str::<Value>(data) {
-                        if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
-                            if let Some(prompt) = usage["prompt_tokens"].as_i64() {
-                                usage_input = usage_input.max(prompt);
-                            }
-                            if let Some(completion) = usage["completion_tokens"].as_i64() {
-                                usage_output += completion;
-                            }
-                        }
-                        let delta = &value["choices"][0]["delta"];
+            let mut stream = response.bytes_stream();
+            let mut decoder = crate::sse::SseDecoder::new();
 
-                        if let Some(part) = delta["content"].as_str() {
-                            if !part.is_empty() {
-                                content.push_str(part);
-                                job.mark_first_token();
-                                job.mark_reasoning_done();
-                                job.emit_delta(part);
-                            }
+            loop {
+                let chunk = match tokio::time::timeout(Duration::from_secs(job.stream_idle_secs()), stream.next()).await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if job.cancel.load(Ordering::SeqCst) {
+                            round_cancelled = true;
+                            break;
                         }
-                        let reasoning = delta["reasoning_content"]
-                            .as_str()
-                            .or_else(|| delta["reasoning"].as_str());
-                        if let Some(part) = reasoning {
-                            if !part.is_empty() {
-                                thinking.push_str(part);
-                                if !saw_reasoning {
-                                    saw_reasoning = true;
-                                    if job.reasoning_effort.as_deref() == Some("off") {
-                                        job.advance_reasoning_off();
-                                    }
+                        return Err("stream stalled while waiting for provider data".to_string());
+                    }
+                };
+                if job.cancel.load(Ordering::SeqCst) {
+                    round_cancelled = true;
+                    break;
+                }
+                let chunk = chunk.map_err(|e| e.to_string())?;
+                for event in decoder.push(&chunk)? {
+
+                    for line in event.lines() {
+                        let line = line.trim();
+                        let Some(data) = line.strip_prefix("data:") else {
+                            continue;
+                        };
+                        let data = data.trim();
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if data == "[DONE]" {
+                            finished = true;
+                            break;
+                        }
+                        if let Ok(value) = serde_json::from_str::<Value>(data) {
+                            if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+                                if let Some(prompt) = usage["prompt_tokens"].as_i64() {
+                                    usage_input = usage_input.max(prompt);
                                 }
+                                if let Some(completion) = usage["completion_tokens"].as_i64() {
+                                    usage_output += completion;
+                                }
+                            }
+                            let delta = &value["choices"][0]["delta"];
+
+                            if let Some(part) = delta["content"].as_str() {
+                                if !part.is_empty() {
+                                    content.push_str(part);
+                                    job.mark_first_token();
+                                    job.mark_reasoning_done();
+                                    job.emit_delta(part);
+                                }
+                            }
+                            // vLLM renamed the field to `reasoning`; older
+                            // servers and most gateways still send `reasoning_content`.
+                            let reasoning = delta["reasoning_content"]
+                                .as_str()
+                                .or_else(|| delta["reasoning"].as_str());
+                            if let Some(part) = reasoning.filter(|part| !part.is_empty()) {
+                                thinking.push_str(part);
+                                saw_reasoning = true;
                                 job.mark_first_token();
                                 job.emit_reasoning(part);
                             }
-                        }
 
-                        if let Some(tc_array) = delta["tool_calls"].as_array() {
-                            for tc in tc_array {
-                                let index = tc["index"].as_u64().unwrap_or(0) as usize;
-                                let entry = calls.entry(index).or_default();
-                                if let Some(id) = tc["id"].as_str() {
-                                    if !id.is_empty() {
-                                        entry.id = id.to_string();
+                            if let Some(tc_array) = delta["tool_calls"].as_array() {
+                                for tc in tc_array {
+                                    let index = tc["index"].as_u64().unwrap_or(0) as usize;
+                                    let entry = calls.entry(index).or_default();
+                                    if let Some(id) = tc["id"].as_str() {
+                                        if !id.is_empty() {
+                                            entry.id = id.to_string();
+                                        }
                                     }
-                                }
-                                if let Some(name) = tc["function"]["name"].as_str() {
-                                    if !name.is_empty() {
-                                        entry.name = name.to_string();
+                                    if let Some(name) = tc["function"]["name"].as_str() {
+                                        if !name.is_empty() {
+                                            entry.name = name.to_string();
+                                        }
                                     }
-                                }
-                                if let Some(args) = tc["function"]["arguments"].as_str() {
-                                    entry.arguments.push_str(args);
+                                    if let Some(args) = tc["function"]["arguments"].as_str() {
+                                        entry.arguments.push_str(args);
+                                    }
                                 }
                             }
                         }
+                    }
+                    if finished {
+                        break;
                     }
                 }
                 if finished {
                     break;
                 }
             }
-            if finished {
-                break;
+
+            if job.reasoning_effort.as_deref() == Some("off")
+                && saw_reasoning
+                && content.is_empty()
+                && calls.is_empty()
+                && !round_cancelled
+                && replays < 2
+            {
+                if let Some(next_body) = replay_with_next_switch(job, &sent) {
+                    replays += 1;
+                    usage_input = saved_input;
+                    usage_output = saved_output;
+                    body = next_body;
+                    continue 'attempt;
+                }
             }
+            break;
         }
 
         if round_cancelled {

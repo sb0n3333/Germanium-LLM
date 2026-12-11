@@ -12,7 +12,7 @@ Germanium is a local-first AI chat client for Windows.
 - No accounts, no telemetry. API keys live in Windows Credential Manager.
 - Current line: `0.2.x` beta.
 
-User-facing docs: [README.md](./README.md) and [EULA.md](./EULA.md). This file is for development agents.
+User-facing docs: [README.md](./README.md) and [LICENSE.md](./LICENSE.md). This file is for development agents.
 
 ## Repository layout
 
@@ -94,7 +94,7 @@ Use this order:
 4. Edit `src-tauri/tauri.conf.json` `version`.
 5. Edit `src/lib/appInfo.ts` `APP_VERSION`.
 6. Edit `src-tauri/src/state.rs` HTTP user agent.
-7. Update README/EULA version lines.
+7. Update README/LICENSE version lines.
 
 `npm version` rejects four-part versions such as `0.2.1.1`; use prerelease tags like `0.2.1-1`. Keep `APP_VERSION` human-readable (for example `0.2.1-3 RC2`) and keep Cargo/npm/tauri.conf on the semver prerelease string.
 
@@ -121,7 +121,7 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 
 ### Reasoning off
 
-OpenAI-compatible servers disagree on how thinking is disabled, so exactly one switch is sent per request (`ReasoningOff` in `chat.rs`). `reasoning_off_candidates` returns the order per endpoint: OpenRouter `reasoning.enabled=false`, DeepSeek `thinking.type=disabled`, DashScope `enable_thinking=false`, OpenAI `reasoning_effort=minimal`; local runtimes are keyed by port — Ollama 11434 `think=false`, LM Studio 1234 `reasoning_effort`, vLLM/llama.cpp 8000/8080 `chat_template_kwargs.enable_thinking=false`, SGLang 30000. Loopback, private ranges, `.local`/`.lan` names and runtime hostnames count as local; unknown gateways start with `reasoning_effort=none`. HTTP 400 falls through to the next switch, the accepted one is stored in `settings["reasoning.off.<host:port>"]`, and a 200 reply that still streams `reasoning_content` advances to the next switch for the following request. `ReasoningOff::Nothing` means the endpoint rejected every switch, so no field is sent. The same helper is used by `complete::complete`, the title generator and the summary path.
+OpenAI-compatible servers disagree on how thinking is disabled, so exactly one switch is sent per request (`ReasoningOff` in `chat.rs`). The universal order (`UNIVERSAL_REASONING_OFF`) is `reasoning_effort=none` → `"minimal"` → `chat_template_kwargs` → `think` → `enable_thinking` → `thinking` → `reasoning`. Endpoints known to prefer a vendor field only move their own variant to the front: OpenRouter `reasoning.enabled=false`, DeepSeek `thinking.type=disabled`, DashScope `enable_thinking=false`, OpenAI `reasoning_effort=minimal`; local runtimes are keyed by port — Ollama 11434 `think=false`, LM Studio 1234 effort, vLLM/llama.cpp 8000/8080 and SGLang 30000 `chat_template_kwargs`. Loopback, private ranges, `.local`/`.lan` names and runtime hostnames count as local. HTTP 400 falls through to the next switch, and the accepted one is stored in `settings["reasoning.off.<host>"]`, shared by every model of that address. A 200 reply that still streams `reasoning_content` or `reasoning` (vLLM renamed the field) replays the round with the next switch, at most twice, while nothing visible has been streamed; `send_openai_chat` keeps the switch that already worked, so one failed replay does not mark the endpoint as unconfigurable. `ReasoningOff::Nothing` means no field is sent. The same helpers are used by `complete::complete`, the title generator and the summary path.
 
 ### Models
 
@@ -209,7 +209,7 @@ OpenAI-compatible servers disagree on how thinking is disabled, so exactly one s
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.1.9)
+## Current state (0.2.2)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
@@ -227,6 +227,7 @@ Release history:
 - **0.2.1.7** renders an agent run as an execution-order timeline (`reasoning`, intermediate `text` and `tool` entries in `steps_json`) instead of grouped cards, stops auto-scrolling when the user reads history, and moves the model picker into a portal with keyboard navigation so it cannot be covered by the preset grid.
 - **0.2.1.8** adds the per-model settings dialog (display name, type, input/output modalities, abilities, limits, prices, built-in tool filter), makes the modalities the source of truth instead of the bare `vision` flag, drives the `modalities` request field from the model, and makes catalog refresh non-destructive for manually edited models.
 - **0.2.1.9** adds local skills, local MCP plugins, model-driven and manual background shells, subagents as a nested tool-free completion, agent browser tools with a DuckDuckGo fallback, collapsible tool/thought groups between replies, and the lazy message window for long chats.
+- **0.2.2** makes reasoning-off work for every OpenAI-compatible endpoint: one universal switch order starting with `reasoning_effort` (`none`, then `minimal`), per-host memory of the accepted switch, an in-place round replay when a server accepts the switch and thinks anyway, and `reasoning` read next to `reasoning_content`. The inline message editor opens with the caret at the end, and long links no longer overflow the user bubble.
 
 Tool execution modes in `tools.rs`:
 - `classic` вЂ” one streaming request, in-memory tool loop, 45 s idle / 300 s per tool.
@@ -237,7 +238,7 @@ Tool execution modes in `tools.rs`:
 
 | Version | Scope |
 |---------|-------|
-| **0.2.1** | Agent Workspace + UI refinements, LSP, tool modes, Aero glass, tray, folder drag & drop, permissions, watcher (shipped through 0.2.1.9) |
+| **0.2.2** | Universal reasoning-off for OpenAI-compatible endpoints, host-level switch memory and in-place replay, plus message-editor caret and bubble overflow fixes |
 
 ### Still experimental in 0.2.1.7
 

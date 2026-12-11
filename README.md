@@ -2,7 +2,7 @@
 
 Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.1.9 - beta
+- **Version:** 0.2.2 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
@@ -164,23 +164,6 @@ prices and categories are applied automatically. You can also add any model manu
 - API keys: Windows Credential Manager (service `com.sb0n3.germanium`)
 - Theme, language, scale and profile: local app storage
 
-
-## Roadmap
-
-| Version | Scope |
-|---------|-------|
-| **0.1.8** | Vertex AI (service account JSON, OAuth, Gemini on Vertex) |
-| **0.1.9** | Files outside WSL + Windows-host code execution; per-reply metrics and compact user-message actions |
-| **0.1.10** | Cross-chat memory (button, tools, `/remember`, editor) and Windows host path normalization |
-| **0.1.11** | Interface schemes (Aero/iOS 6/hybrids) and per-message model attribution |
-| **0.1.12** | Background tasks/schedules; video studio; knowledge base; decision studio; model roles; persistent model selection; searchable model picker |
-| **0.1.13** | DuckDuckGo default and Yandex search; Discord Rich Presence; AIMP mini-player and Agent tools; themed context menu |
-| **0.1.14** | Messages navigator and FTS5 search; pin/folders/tags; export/import; backup/restore; presets and prompt library |
-| **0.1.15** | Preset detach fix; temperature mode; agent step visualisation and `host_edit_file`; custom context menu |
-| **0.1.16** | Tabbed right dock, embedded Edge WebView2 browser, dock terminal, quick-action shortcuts |
-| **0.2.0** | Windows GUI control with approvals; 0.2.0 checklist closed |
-| **0.2.1** | Agent Workspace: Files/Checkpoints/Git/Plan/Problems tabs, patch engine, LSP, ConPTY terminal, UI refinements, tool execution modes, Aero glass, tray, folder drag & drop |
-
 ### Shipped in 0.1.12 - 0.1.15
 
 - **0.1.12**: background tasks and schedules; video studio; embeddings-backed knowledge base with citations; decision studio; model roles; persistent provider/model selection; searchable model picker with ghost completion.
@@ -234,6 +217,13 @@ prices and categories are applied automatically. You can also add any model manu
 - **Aero glass**: Windows 7-style blurred, translucent chrome with configurable blur radius and tint in Settings → General.
 - **Minimize to tray**: closing hides the window to the tray; Show/Hide/Quit menu and left-click toggle; background tasks continue.
 - **Drag & drop chats into folders**, and drop onto the unfiled area to unfile.
+
+### Shipped in 0.2.2
+
+- **Reasoning off works on every OpenAI-compatible endpoint**: one switch per request in a single universal order — `reasoning_effort: none`, then `minimal`, then the vendor fields — with the local runtimes (Ollama, LM Studio, vLLM/llama.cpp, SGLang) starting with their own flag. A rejected switch (HTTP 400) falls through to the next one, and the accepted one is remembered per address, so every model behind the same gateway keeps using the same request shape.
+- **Silent thinking is caught**: when a server accepts the switch and still streams reasoning, the round is replayed once with the next switch instead of pretending it worked. Both `reasoning_content` and vLLM's newer `reasoning` field are read.
+- **Message editor**: opening a user message for editing puts the caret at the end instead of the start.
+- **Long links** no longer overflow the user bubble.
 
 ### Shipped in 0.2.1.9
 

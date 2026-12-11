@@ -131,6 +131,12 @@ button {
   background: var(--accent-soft);
 }
 
+/* Long URLs and unbroken words must stay inside the user bubble. */
+.ui-bubble-user {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* ---- markdown ---- */
 .md {
   overflow-wrap: anywhere;

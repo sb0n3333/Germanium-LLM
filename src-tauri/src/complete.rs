@@ -83,6 +83,7 @@ pub async fn complete(
                     value["usage"]["completion_tokens"].as_i64().unwrap_or(0),
                     message["reasoning_content"]
                         .as_str()
+                        .or_else(|| message["reasoning"].as_str())
                         .map(|reasoning| reasoning.chars().count())
                         .unwrap_or(0),
                 ));

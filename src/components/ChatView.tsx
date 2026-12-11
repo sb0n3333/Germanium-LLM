@@ -1815,7 +1815,7 @@ function BubbleInner({
         <div
           className={
             isUser
-              ? "ui-bubble-user rounded-2xl rounded-tr-sm bg-[var(--bubble-user)] px-3.5 py-2"
+              ? "ui-bubble-user min-w-0 rounded-2xl rounded-tr-sm bg-[var(--bubble-user)] px-3.5 py-2"
               : ""
           }
         >
@@ -1907,7 +1907,16 @@ function BubbleInner({
               }
             />
             <textarea
-              autoFocus
+              // Focusing a controlled textarea in WebView2 puts the caret at
+              // the start; the editor is always opened to append, so the caret
+              // is placed at the end once, on mount.
+              ref={(node) => {
+                if (!node || node.dataset.caretPlaced === "1") return;
+                node.dataset.caretPlaced = "1";
+                node.focus();
+                const end = node.value.length;
+                node.setSelectionRange(end, end);
+              }}
               value={editText}
               onChange={(e) => message && setEditDraft(message.id, e.target.value)}
               onKeyDown={(e) => {
@@ -1988,7 +1997,7 @@ function BubbleInner({
             </div>
           </div>
         ) : isUser ? (
-          <div className="whitespace-pre-wrap text-[14px] leading-[1.6]">
+          <div className="min-w-0 whitespace-pre-wrap break-words text-[14px] leading-[1.6] [overflow-wrap:anywhere]">
             {actualContent}
           </div>
         ) : actualContent && (!streaming || !timelineHasText) ? (
