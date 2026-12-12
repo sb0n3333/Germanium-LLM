@@ -256,6 +256,7 @@ pub async fn send_chat(
     attachments: Vec<Attachment>,
     confirm_mode: String,
     parent_id: Option<String>,
+    edit: Option<bool>,
 ) -> Result<(), String> {
     let conv = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
@@ -597,7 +598,11 @@ pub async fn send_chat(
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         // Only trust a parent that really belongs to this conversation: a stale
         // id (chat switched mid-request, deleted message) would orphan the new
-        // turn and make the whole history disappear from the active path.
+        // turn and make the whole history disappear from the active path. An
+        // edit keeps the exact parent of the message it replaces, so editing a
+        // root message branches from the root instead of landing after the last
+        // answer; a fresh message falls back to the active leaf.
+        let editing = edit.unwrap_or(false);
         let parent = parent_id
             .as_deref()
             .map(str::trim)
@@ -611,7 +616,13 @@ pub async fn send_chat(
                 .is_ok()
             })
             .map(str::to_string)
-            .or_else(|| conv.active_leaf_id.clone());
+            .or_else(|| {
+                if editing {
+                    None
+                } else {
+                    conv.active_leaf_id.clone()
+                }
+            });
         let message = db::insert_message(
             &conn,
             &conversation_id,

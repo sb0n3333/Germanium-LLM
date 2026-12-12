@@ -209,7 +209,7 @@ OpenAI-compatible servers disagree on how thinking is disabled, so exactly one s
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.3)
+## Current state (0.2.3.2)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
@@ -229,6 +229,7 @@ Release history:
 - **0.2.1.9** adds local skills, local MCP plugins, model-driven and manual background shells, subagents as a nested tool-free completion, agent browser tools with a DuckDuckGo fallback, collapsible tool/thought groups between replies, and the lazy message window for long chats.
 - **0.2.2** makes reasoning-off work for every OpenAI-compatible endpoint: one universal switch order starting with `reasoning_effort` (`none`, then `minimal`), per-host memory of the accepted switch, an in-place round replay when a server accepts the switch and thinks anyway, and `reasoning` read next to `reasoning_content`. The inline message editor opens with the caret at the end, and long links no longer overflow the user bubble.
 - **0.2.3** fixes long-chat responsiveness: the lazy message window now applies to freshly loaded conversations (it used to mount the whole history), streamed deltas are batched every 40 ms, the streaming markdown parse is deferred, the sidebar and message list stop re-rendering per token, and a new chat can be created while another conversation is still streaming.
+- **0.2.3.2** fixes editing: `send_chat` takes an `edit` flag so an edited message keeps its exact parent instead of falling back to the active leaf, which used to append an edit of the first (root) message after the answer; closing the inline editor also drops its draft.
 
 Tool execution modes in `tools.rs`:
 - `classic` вЂ” one streaming request, in-memory tool loop, 45 s idle / 300 s per tool.
@@ -239,7 +240,7 @@ Tool execution modes in `tools.rs`:
 
 | Version | Scope |
 |---------|-------|
-| **0.2.3** | Long-chat responsiveness: working lazy window, batched streaming updates, deferred markdown, fewer per-token re-renders |
+| **0.2.3.2** | Fix message editing: edits keep the parent of the replaced message (root edits branch instead of appending) |
 
 ### Still experimental in 0.2.1.7
 

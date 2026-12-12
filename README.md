@@ -2,7 +2,7 @@
 
 Minimalist local AI chat client for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.3 - beta
+- **Version:** 0.2.3.2 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
@@ -217,6 +217,11 @@ prices and categories are applied automatically. You can also add any model manu
 - **Aero glass**: Windows 7-style blurred, translucent chrome with configurable blur radius and tint in Settings → General.
 - **Minimize to tray**: closing hides the window to the tray; Show/Hide/Quit menu and left-click toggle; background tasks continue.
 - **Drag & drop chats into folders**, and drop onto the unfiled area to unfile.
+
+### Shipped in 0.2.3.2
+
+- **Editing a message replaces it again.** "New version" on a message used to re-send the edited text as the next message when the message had no parent (the first message in a chat): the backend substituted the conversation's active leaf for a missing parent. `send_chat` now takes an explicit `edit` flag, and an edit keeps the exact parent of the message it replaces — editing the first message creates a new root branch instead of appending after the answer.
+- Closing the inline editor without sending clears its draft, so reopening it shows the message text again instead of the abandoned edit.
 
 ### Shipped in 0.2.3
 

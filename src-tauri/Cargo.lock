@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "germanium"
-version = "0.2.3"
+version = "0.2.3-2"
 dependencies = [
  "base64 0.22.1",
  "calamine",

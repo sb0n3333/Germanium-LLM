@@ -657,6 +657,7 @@ export const api = {
     attachments: Attachment[],
     confirmMode: string,
     parentId?: string | null,
+    edit?: boolean,
   ) =>
     invoke<void>("send_chat", {
       conversationId,
@@ -665,6 +666,7 @@ export const api = {
       attachments,
       confirmMode,
       parentId: parentId ?? null,
+      edit: edit ?? false,
     }),
   cancelChat: (requestId: string) =>
     invoke<void>("cancel_chat", { requestId }),

@@ -1871,6 +1871,7 @@ export const useStore = create<Store>((set, get) => ({
         attachments,
         confirmMode,
         message.parentId,
+        true,
       );
     } catch (e) {
       set((s) => ({
@@ -1917,7 +1918,16 @@ export const useStore = create<Store>((set, get) => ({
     }));
   },
 
-  cancelEditing: () => set({ editingId: null }),
+  cancelEditing: () =>
+    set((s) => {
+      const editDrafts = { ...s.editDrafts };
+      const editAttachments = { ...s.editAttachments };
+      if (s.editingId) {
+        delete editDrafts[s.editingId];
+        delete editAttachments[s.editingId];
+      }
+      return { editingId: null, editDrafts, editAttachments };
+    }),
 
   switchBranch: async (messageId, direction) => {
     const { activeId } = get();
