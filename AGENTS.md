@@ -121,7 +121,7 @@ Tools are defined once (`tool_definitions`) and converted per provider. Tool app
 
 ### Reasoning off
 
-OpenAI-compatible servers disagree on how thinking is disabled, so exactly one switch is sent per request (`ReasoningOff` in `chat.rs`). The universal order (`UNIVERSAL_REASONING_OFF`) is `reasoning_effort=none` → `"minimal"` → `chat_template_kwargs` → `think` → `enable_thinking` → `thinking` → `reasoning`. Endpoints known to prefer a vendor field only move their own variant to the front: OpenRouter `reasoning.enabled=false`, DeepSeek `thinking.type=disabled`, DashScope `enable_thinking=false`, OpenAI `reasoning_effort=minimal`; local runtimes are keyed by port — Ollama 11434 `think=false`, LM Studio 1234 effort, vLLM/llama.cpp 8000/8080 and SGLang 30000 `chat_template_kwargs`. Loopback, private ranges, `.local`/`.lan` names and runtime hostnames count as local. HTTP 400 falls through to the next switch, and the accepted one is stored in `settings["reasoning.off.<host>"]`, shared by every model of that address. A 200 reply that still streams `reasoning_content` or `reasoning` (vLLM renamed the field) replays the round with the next switch, at most twice, while nothing visible has been streamed; `send_openai_chat` keeps the switch that already worked, so one failed replay does not mark the endpoint as unconfigurable. `ReasoningOff::Nothing` means no field is sent. The same helpers are used by `complete::complete`, the title generator and the summary path.
+OpenAI-compatible servers disagree on how thinking is disabled, so exactly one switch is sent per request (`ReasoningOff` in `chat.rs`). The universal order (`UNIVERSAL_REASONING_OFF`) is `reasoning_effort=none` → `"minimal"` → `chat_template_kwargs` → `think` → `enable_thinking` → `thinking` → `reasoning`. Endpoints known to prefer a vendor field only move their own variant to the front: OpenRouter `reasoning.enabled=false`, DeepSeek `thinking.type=disabled`, DashScope `enable_thinking=false`, OpenAI `reasoning_effort=minimal`; local runtimes are keyed by port — Ollama 11434 `think=false`, LM Studio 1234 effort, vLLM/llama.cpp 8000/8080 and SGLang 30000 `chat_template_kwargs`. Loopback, private ranges, `.local`/`.lan` names and runtime hostnames count as local. HTTP 400 falls through to the next switch, and the accepted one is stored in `settings["reasoning.off.<host>"]`, shared by every model of that address. A 200 reply that still streams `reasoning_content` or `reasoning` (vLLM renamed the field) proves the switch was ignored, not accepted: that key is written to `settings["reasoning.off.dead.<host>::<model>"]` and skipped from then on, because a "think less" hint that does not disable reasoning only degrades the answer. Once every candidate is dead the request is sent with **no** reasoning field (`ReasoningOff::Nothing`), so the model uses its own default instead of an artificially small thinking budget; that thinking then becomes visible in the UI and is persisted, because hiding it would misrepresent the answer. A round with no visible text and no tool calls is still replayed once or twice with the next non-dead switch, and `send_openai_chat` keeps the switch that already worked so one failed replay does not mark the endpoint as unconfigurable. The same helpers are used by `complete::complete`, the title generator and the summary path.
 
 ### Models
 
@@ -209,7 +209,7 @@ OpenAI-compatible servers disagree on how thinking is disabled, so exactly one s
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.3.2)
+## Current state (0.2.3.3)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
@@ -230,6 +230,7 @@ Release history:
 - **0.2.2** makes reasoning-off work for every OpenAI-compatible endpoint: one universal switch order starting with `reasoning_effort` (`none`, then `minimal`), per-host memory of the accepted switch, an in-place round replay when a server accepts the switch and thinks anyway, and `reasoning` read next to `reasoning_content`. The inline message editor opens with the caret at the end, and long links no longer overflow the user bubble.
 - **0.2.3** fixes long-chat responsiveness: the lazy message window now applies to freshly loaded conversations (it used to mount the whole history), streamed deltas are batched every 40 ms, the streaming markdown parse is deferred, the sidebar and message list stop re-rendering per token, and a new chat can be created while another conversation is still streaming.
 - **0.2.3.2** fixes editing: `send_chat` takes an `edit` flag so an edited message keeps its exact parent instead of falling back to the active leaf, which used to append an edit of the first (root) message after the answer; closing the inline editor also drops its draft.
+- **0.2.3.3** fixes reasoning-off quality: a switch that answered normally while still streaming thinking is no longer stored as accepted, it is marked ineffective per endpoint and model and skipped; when nothing is left no reasoning field is sent, so the model keeps its default thinking budget, and that thinking is shown and persisted instead of silently dropped.
 
 Tool execution modes in `tools.rs`:
 - `classic` вЂ” one streaming request, in-memory tool loop, 45 s idle / 300 s per tool.
@@ -240,7 +241,7 @@ Tool execution modes in `tools.rs`:
 
 | Version | Scope |
 |---------|-------|
-| **0.2.3.2** | Fix message editing: edits keep the parent of the replaced message (root edits branch instead of appending) |
+| **0.2.3.3** | Fix reasoning-off quality: an ignored switch is remembered and dropped instead of forcing `reasoning_effort: minimal` |
 
 ### Still experimental in 0.2.1.7
 

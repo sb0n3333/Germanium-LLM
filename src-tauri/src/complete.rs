@@ -39,7 +39,7 @@ pub async fn complete(
                 body["max_tokens"] = json!(max);
             }
             let choice = if reasoning_off {
-                Some(crate::chat::apply_reasoning_off(state, &mut body, base))
+                Some(crate::chat::apply_reasoning_off(state, &mut body, base, model))
             } else {
                 None
             };

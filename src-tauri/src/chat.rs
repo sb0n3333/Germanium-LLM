@@ -783,6 +783,7 @@ pub async fn send_chat(
         first_token_at: OnceLock::new(),
         reasoning_started_at: OnceLock::new(),
         reasoning_ms: AtomicI64::new(0),
+        reasoning_hidden: AtomicBool::new(true),
         patch_applied: AtomicBool::new(false),
         steps: Mutex::new(Vec::new()),
         tool_diffs: Mutex::new(HashMap::new()),
@@ -2696,6 +2697,10 @@ struct StreamJob {
     first_token_at: OnceLock<Instant>,
     reasoning_started_at: OnceLock<Instant>,
     reasoning_ms: AtomicI64,
+    /// True while a reasoning-off switch is actually in the request. When the
+    /// endpoint ignores every switch we stop sending one, and the thinking the
+    /// model produces anyway is shown instead of being silently withheld.
+    reasoning_hidden: AtomicBool,
     patch_applied: AtomicBool,
     steps: Mutex<Vec<MessageStep>>,
     tool_diffs: Mutex<HashMap<String, DiffStat>>,
@@ -2791,17 +2796,40 @@ impl StreamJob {
     /// switch is remembered per endpoint, so each provider keeps its own.
     fn apply_openai_reasoning(&self, body: &mut Value) {
         match self.reasoning_effort.as_deref() {
-            Some("off") => match self.db.lock() {
-                Ok(conn) => disable_openai_reasoning_with(&conn, body, &self.base_url),
-                Err(_) => disable_openai_reasoning(body, &self.base_url),
-            },
+            Some("off") => {
+                let choice = match self.db.lock() {
+                    Ok(conn) => {
+                        disable_openai_reasoning_with(&conn, body, &self.base_url, &self.model)
+                    }
+                    Err(_) => disable_openai_reasoning(body, &self.base_url),
+                };
+                // With no switch left the endpoint thinks on its own terms, so
+                // hiding the thinking would only misrepresent the answer.
+                self.reasoning_hidden
+                    .store(choice != ReasoningOff::Nothing, Ordering::SeqCst);
+            }
             Some(value) => body["reasoning_effort"] = json!(value),
             None => {}
         }
     }
 
+    /// Thinking reaches the UI only when reasoning was requested, or when the
+    /// endpoint ignores the off switch and there is nothing left to hide.
+    fn reasoning_visible(&self) -> bool {
+        self.reasoning_effort.as_deref() != Some("off")
+            || !self.reasoning_hidden.load(Ordering::SeqCst)
+    }
+
+    /// Remember that this endpoint answered successfully but still streamed
+    /// thinking, so the same hint is not repeated on the next turn.
+    fn mark_reasoning_switch_dead(&self, used: ReasoningOff) {
+        if let Ok(conn) = self.db.lock() {
+            mark_reasoning_switch_dead(&conn, &self.base_url, &self.model, used);
+        }
+    }
+
     fn emit_reasoning(&self, delta: &str) {
-        if self.reasoning_effort.as_deref() == Some("off") {
+        if !self.reasoning_visible() {
             return;
         }
         let _ = self.reasoning_started_at.set(Instant::now());
@@ -4964,22 +4992,90 @@ pub(crate) fn reasoning_off_candidates(base_url: &str) -> Vec<ReasoningOff> {
 fn replay_with_next_switch(job: &StreamJob, sent: &Value) -> Option<Value> {
     let used = ReasoningOff::from_body(sent)?;
     let candidates = reasoning_off_candidates(&job.base_url);
+    let dead = match job.db.lock() {
+        Ok(conn) => dead_switches(&conn, &job.base_url, &job.model),
+        Err(_) => Vec::new(),
+    };
     let index = candidates.iter().position(|candidate| *candidate == used)?;
-    let next = *candidates.get(index + 1)?;
+    let next = *candidates
+        .iter()
+        .skip(index + 1)
+        .find(|candidate| !dead.contains(candidate))?;
     let mut retry = sent.clone();
     strip_reasoning_fields(&mut retry);
     next.apply(&mut retry);
     Some(retry)
 }
 
-/// The switch this endpoint already accepted, or the first candidate.
-pub(crate) fn reasoning_off_choice(conn: &rusqlite::Connection, base_url: &str) -> ReasoningOff {
-    let key = format!("reasoning.off.{}", endpoint_host(base_url));
-    db::get_setting(conn, &key)
+/// Settings key for the switches this endpoint and model answered normally and
+/// still thought through.
+fn dead_switch_key(base_url: &str, model: &str) -> String {
+    format!(
+        "reasoning.off.dead.{}::{}",
+        endpoint_host(base_url),
+        model.trim().to_ascii_lowercase()
+    )
+}
+
+/// Switches that produced a successful answer with thinking anyway. A "think
+/// less" hint that is ignored does not disable reasoning, it only degrades the
+/// answer, so these are skipped from then on.
+fn dead_switches(
+    conn: &rusqlite::Connection,
+    base_url: &str,
+    model: &str,
+) -> Vec<ReasoningOff> {
+    db::get_setting(conn, &dead_switch_key(base_url, model))
         .as_deref()
-        .and_then(ReasoningOff::parse)
-        .or_else(|| reasoning_off_candidates(base_url).first().copied())
-        .unwrap_or(ReasoningOff::EffortNone)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .map(|keys| keys.iter().filter_map(|key| ReasoningOff::parse(key)).collect())
+        .unwrap_or_default()
+}
+
+/// Record a switch that let the model think anyway. Scoped to endpoint and
+/// model, because another model on the same gateway may honour it.
+fn mark_reasoning_switch_dead(
+    conn: &rusqlite::Connection,
+    base_url: &str,
+    model: &str,
+    choice: ReasoningOff,
+) {
+    if choice == ReasoningOff::Nothing {
+        return;
+    }
+    let mut dead = dead_switches(conn, base_url, model);
+    if dead.contains(&choice) {
+        return;
+    }
+    dead.push(choice);
+    let keys: Vec<&'static str> = dead.iter().map(|item| item.key()).collect();
+    if let Ok(raw) = serde_json::to_string(&keys) {
+        let _ = db::set_setting(conn, &dead_switch_key(base_url, model), &raw);
+    }
+}
+
+/// The switch this endpoint already accepted. Switches that turned out not to
+/// stop the model from thinking are skipped, so a hint that only makes answers
+/// worse is never repeated.
+pub(crate) fn reasoning_off_choice(
+    conn: &rusqlite::Connection,
+    base_url: &str,
+    model: &str,
+) -> ReasoningOff {
+    let dead = dead_switches(conn, base_url, model);
+    let key = format!("reasoning.off.{}", endpoint_host(base_url));
+    let stored = db::get_setting(conn, &key)
+        .as_deref()
+        .and_then(ReasoningOff::parse);
+    match stored {
+        // Every known switch was rejected by this endpoint: send nothing.
+        Some(ReasoningOff::Nothing) => ReasoningOff::Nothing,
+        Some(choice) if !dead.contains(&choice) => choice,
+        _ => reasoning_off_candidates(base_url)
+            .into_iter()
+            .find(|candidate| !dead.contains(candidate))
+            .unwrap_or(ReasoningOff::Nothing),
+    }
 }
 
 pub(crate) fn set_reasoning_off_choice(
@@ -5015,23 +5111,32 @@ pub(crate) fn reasoning_off_fallbacks(
 
 /// Apply the reasoning-off switch without database access. Used where no
 /// settings handle is available; the first candidate of the endpoint is used.
-pub(crate) fn disable_openai_reasoning(body: &mut Value, base_url: &str) {
+pub(crate) fn disable_openai_reasoning(
+    body: &mut Value,
+    base_url: &str,
+) -> ReasoningOff {
     strip_reasoning_fields(body);
-    reasoning_off_candidates(base_url)
+    let choice = reasoning_off_candidates(base_url)
         .first()
         .copied()
-        .unwrap_or(ReasoningOff::EffortNone)
-        .apply(body);
+        .unwrap_or(ReasoningOff::EffortNone);
+    choice.apply(body);
+    choice
 }
 
-/// Apply the switch this endpoint has already accepted.
+/// Apply the switch this endpoint has already accepted, returning it. Nothing
+/// means the endpoint ignores every known switch, and the request is sent
+/// without a reasoning field.
 pub(crate) fn disable_openai_reasoning_with(
     conn: &rusqlite::Connection,
     body: &mut Value,
     base_url: &str,
-) {
+    model: &str,
+) -> ReasoningOff {
     strip_reasoning_fields(body);
-    reasoning_off_choice(conn, base_url).apply(body);
+    let choice = reasoning_off_choice(conn, base_url, model);
+    choice.apply(body);
+    choice
 }
 
 /// Apply reasoning-off using the app database, returning the chosen variant.
@@ -5039,10 +5144,11 @@ pub(crate) fn apply_reasoning_off(
     state: &AppState,
     body: &mut Value,
     base_url: &str,
+    model: &str,
 ) -> ReasoningOff {
     strip_reasoning_fields(body);
     let choice = match state.db.lock() {
-        Ok(conn) => reasoning_off_choice(&conn, base_url),
+        Ok(conn) => reasoning_off_choice(&conn, base_url, model),
         Err(_) => reasoning_off_candidates(base_url)
             .first()
             .copied()
@@ -5060,8 +5166,11 @@ async fn finish_native(
     usage_output: i64,
     cancelled: bool,
 ) -> Result<(), String> {
-    // The final round's reasoning belongs after the last tool row.
-    job.record_segment("reasoning", &thinking);
+    // The final round's reasoning belongs after the last tool row, but only
+    // when the user was allowed to see it.
+    if job.reasoning_visible() {
+        job.record_segment("reasoning", &thinking);
+    }
 
     let has_content = !content.trim().is_empty();
     let has_thinking = !thinking.trim().is_empty();
@@ -5082,7 +5191,11 @@ async fn finish_native(
     let (duration_ms, ttft_ms) = job.metrics();
     let message = {
         let conn = job.db.lock().map_err(|e| e.to_string())?;
-        let thinking_opt = if job.reasoning_effort.as_deref() == Some("off") || thinking.is_empty() {
+        // Thinking is only stored when it is part of what the user sees: either
+        // reasoning was requested, or the endpoint ignores the off switch and
+        // the stream shows it anyway.
+        let hidden = !job.reasoning_visible();
+        let thinking_opt = if hidden || thinking.is_empty() {
             None
         } else {
             Some(thinking.as_str())
@@ -6100,6 +6213,15 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
                 if finished { break; }
             }
 
+            // An answer that still carried thinking means this switch was
+            // ignored: remember it, so the next turn tries another shape
+            // instead of repeating a "think less" hint that degrades answers.
+            if saw_reasoning && job.reasoning_effort.as_deref() == Some("off") {
+                if let Some(used) = ReasoningOff::from_body(&sent) {
+                    job.mark_reasoning_switch_dead(used);
+                }
+            }
+
             if job.reasoning_effort.as_deref() == Some("off")
                 && saw_reasoning
                 && content.is_empty()
@@ -6284,8 +6406,17 @@ async fn send_openai_chat(
         return Ok(last);
     }
     let stored = match job.db.lock() {
-        Ok(conn) => reasoning_off_choice(&conn, &job.base_url),
+        Ok(conn) => reasoning_off_choice(&conn, &job.base_url, &job.model),
         Err(_) => ReasoningOff::Nothing,
+    };
+    // Nothing left to send: the switch is not the reason for the 400, so the
+    // error belongs to the caller instead of a pointless retry sweep.
+    if stored == ReasoningOff::Nothing && ReasoningOff::from_body(body).is_none() {
+        return Ok(last);
+    }
+    let dead = match job.db.lock() {
+        Ok(conn) => dead_switches(&conn, &job.base_url, &job.model),
+        Err(_) => Vec::new(),
     };
     let candidates = reasoning_off_candidates(&job.base_url);
     let used = ReasoningOff::from_body(body);
@@ -6295,17 +6426,20 @@ async fn send_openai_chat(
     let retries: Vec<ReasoningOff> = match used.filter(|used| *used != stored) {
         Some(used) => {
             let mut retries = Vec::new();
-            if stored != ReasoningOff::Nothing {
+            if stored != ReasoningOff::Nothing && !dead.contains(&stored) {
                 retries.push(stored);
             }
             retries.extend(
                 reasoning_off_fallbacks(&candidates, used)
                     .into_iter()
-                    .filter(|next| *next != stored),
+                    .filter(|next| *next != stored && !dead.contains(next)),
             );
             retries
         }
-        None => reasoning_off_fallbacks(&candidates, used.unwrap_or(stored)),
+        None => reasoning_off_fallbacks(&candidates, used.unwrap_or(stored))
+            .into_iter()
+            .filter(|next| !dead.contains(next))
+            .collect(),
     };
     for next in retries {
         let mut retry = body.clone();
@@ -6497,6 +6631,15 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
                 }
             }
 
+            // An answer that still carried thinking means this switch was
+            // ignored: remember it, so the next turn tries another shape
+            // instead of repeating a "think less" hint that degrades answers.
+            if saw_reasoning && job.reasoning_effort.as_deref() == Some("off") {
+                if let Some(used) = ReasoningOff::from_body(&sent) {
+                    job.mark_reasoning_switch_dead(used);
+                }
+            }
+
             if job.reasoning_effort.as_deref() == Some("off")
                 && saw_reasoning
                 && content.is_empty()
@@ -6569,7 +6712,9 @@ async fn run_agent(job: &StreamJob) -> Result<(), String> {
             break;
         }
 
-        job.record_segment("reasoning", &thinking);
+        if job.reasoning_visible() {
+            job.record_segment("reasoning", &thinking);
+        }
         job.record_segment("text", &content);
 
         let assistant_calls: Vec<Value> = resolved
