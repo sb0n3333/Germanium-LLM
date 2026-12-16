@@ -2079,12 +2079,12 @@ async function readAttachments(files: ArrayLike<File>): Promise<Attachment[]> {
     const isDocument = isDocumentFile(file);
     const isVideo =
       file.type.startsWith("video/") ||
-      /\.(mp4|m4v|webm|mov|mkv|avi)$/i.test(file.name);    const limit = isVideo
-      ? VIDEO_ATTACHMENT_LIMIT
-      : isDocument
-        ? 20 * 1024 * 1024
-        : 12 * 1024 * 1024;
-    if (file.size > limit) {
+      /\.(mp4|m4v|webm|mov|mkv|avi)$/i.test(file.name);
+    // Documents are parsed on the backend and sent as raw bytes, so their size
+    // is not limited here. Images, audio and video travel inline inside the
+    // model request, which is what those caps protect.
+    const limit = isVideo ? VIDEO_ATTACHMENT_LIMIT : 12 * 1024 * 1024;
+    if (!isDocument && file.size > limit) {
       // Silent drops used to make "nothing happens" bugs impossible to explain.
       out.push({
         name: file.name,
