@@ -3004,6 +3004,9 @@ function KnowledgeTab() {  const { t } = useI18n();
         <p className="mt-1 max-w-xl text-[12px] leading-relaxed text-[var(--text-muted)]">
           {t("knowledge.hint")}
         </p>
+        <p className="mt-1 max-w-xl text-[11px] leading-relaxed text-[var(--text-faint)]">
+          {t("knowledge.formatsHint")}
+        </p>
       </div>
 
       {error && (
@@ -3116,7 +3119,7 @@ function KnowledgeTab() {  const { t } = useI18n();
                   ref={fileRef}
                   type="file"
                   className="hidden"
-                  accept=".pdf,.docx,.odt,.xlsx,.pptx,.epub,.rtf,.txt,.md,.csv,.json"
+                  accept=".pdf,.docx,.docm,.dotx,.odt,.odp,.xlsx,.xlsm,.xltx,.xltm,.xlsb,.xls,.ods,.pptx,.pptm,.potx,.epub,.rtf,.html,.htm,.xhtml,.txt,.md,.markdown,.mdx,.csv,.tsv,.json,.jsonl,.ndjson,.yaml,.yml,.toml,.ini,.cfg,.conf,.properties,.env,.log,.xml,.svg,.css,.scss,.less,.js,.mjs,.cjs,.jsx,.ts,.tsx,.vue,.svelte,.rs,.py,.pyw,.go,.java,.kt,.kts,.scala,.c,.h,.cc,.cpp,.cxx,.hpp,.hh,.cs,.vb,.rb,.php,.pl,.lua,.r,.swift,.dart,.sh,.bash,.zsh,.fish,.ps1,.psm1,.bat,.cmd,.sql,.graphql,.gql,.proto,.rst,.adoc,.asciidoc,.org,.tex,.latex,.bib,.srt,.vtt,.ass,.ssa,.eml,.mbox,.diff,.patch,.gradle"
                   onChange={(e) => {
                     addFile(e.target.files?.[0]);
                     e.currentTarget.value = "";

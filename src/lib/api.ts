@@ -91,6 +91,7 @@ export type Conversation = {
   activeLeafId: string | null;
   toolState: string | null;
   knowledgeBaseId: string | null;
+  knowledgeBaseIds: string[];
   pinned: boolean;
   folderId: string | null;
   tags: string[];
@@ -417,6 +418,8 @@ export type KnowledgeHit = {
   source: string;
   content: string;
   score: number;
+  baseId: string;
+  baseName: string;
 };
 
 export type IntegrationsConfig = {
@@ -730,8 +733,8 @@ export const api = {
       query,
       limit: limit ?? null,
     }),
-  setConversationKnowledge: (id: string, baseId: string | null) =>
-    invoke<string | null>("set_conversation_knowledge", { id, baseId }),
+  setConversationKnowledge: (id: string, baseIds: string[]) =>
+    invoke<string[]>("set_conversation_knowledge", { id, baseIds }),
 
   getIntegrations: () => invoke<IntegrationsConfig>("get_integrations"),
   setIntegrations: (

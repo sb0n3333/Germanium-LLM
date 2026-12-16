@@ -368,5 +368,9 @@
   "settings.wallpaperFit.fit": "Anpassen",
   "settings.wallpaperFit.stretch": "Strecken",
   "settings.wallpaperFit.center": "Zentriert",
-  "settings.wallpaperFit.tile": "Kacheln"
+  "settings.wallpaperFit.tile": "Kacheln",
+  "knowledge.attach": "Wissensdatenbanken f?r diesen Chat",
+  "knowledge.selectedCount": "{count} ausgew?hlt",
+  "knowledge.attachHint": "W?hlen Sie eine oder mehrere Wissensdatenbanken aus. Das Modell erh?lt Ausz?ge aus allen ausgew?hlten Datenbanken.",
+  "knowledge.formatsHint": "Unterst?tzte Dateien: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML und Textformate (TXT, Markdown, CSV, JSON, YAML, XML, Code und weitere)."
 }

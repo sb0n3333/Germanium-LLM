@@ -516,9 +516,23 @@ pub async fn send_chat(
         None
     };
 
-    let knowledge_prompt = match conv.knowledge_base_id.as_deref() {
-        Some(base_id) => knowledge::prompt_section(&state, base_id, &content).await,
-        None => None,
+    let mut knowledge_base_ids = conv.knowledge_base_ids.clone();
+    if knowledge_base_ids.is_empty() {
+        if let Some(base_id) = conv.knowledge_base_id.clone() {
+            knowledge_base_ids.push(base_id);
+        }
+    }
+    let knowledge_prompt = if knowledge_base_ids.is_empty() {
+        None
+    } else {
+        match knowledge::prompt_section(&state, &knowledge_base_ids, &content).await {
+            Ok(section) => section,
+            Err(error) => Some(format!(
+                "\n\n## Knowledge base context\n\
+                 The knowledge base could not be searched: {error}. \
+                 Tell the user that the knowledge base retrieval failed and include the error.\n"
+            )),
+        }
     };
 
     let mut mcp_bindings: Vec<McpBinding> = Vec::new();

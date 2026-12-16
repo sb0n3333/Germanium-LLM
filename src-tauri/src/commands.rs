@@ -685,7 +685,7 @@ pub fn create_conversation(
             Some(id) => db::get_assistant(c, id)?,
             None => None,
         };
-        let conv = Conversation {
+        let mut conv = Conversation {
             id: uuid::Uuid::new_v4().to_string(),
             title: "New chat".to_string(),
             assistant_id: preset.as_ref().map(|p| p.id.clone()),
@@ -705,6 +705,11 @@ pub fn create_conversation(
             active_leaf_id: None,
             tool_state: preset.as_ref().and_then(|p| p.tools_json.clone()),
             knowledge_base_id: preset.as_ref().and_then(|p| p.knowledge_base_id.clone()),
+            knowledge_base_ids: preset
+                .as_ref()
+                .and_then(|p| p.knowledge_base_id.clone())
+                .into_iter()
+                .collect(),
             pinned: false,
             folder_id: None,
             tags: Vec::new(),
@@ -731,6 +736,11 @@ pub fn create_conversation(
                 conv.updated_at
             ],
         )?;
+        if !conv.knowledge_base_ids.is_empty() {
+            conv.knowledge_base_ids =
+                db::set_conversation_knowledge_bases(c, &conv.id, &conv.knowledge_base_ids)?;
+            conv.knowledge_base_id = conv.knowledge_base_ids.first().cloned();
+        }
         Ok(conv)
     })
 }
@@ -738,6 +748,10 @@ pub fn create_conversation(
 #[tauri::command]
 pub fn delete_conversation(state: State<'_, AppState>, id: String) -> Result<(), String> {
     with_db(&state, |c| {
+        c.execute(
+            "DELETE FROM conversation_knowledge_bases WHERE conversation_id = ?1",
+            params![id],
+        )?;
         c.execute("DELETE FROM messages WHERE conversation_id = ?1", params![id])?;
         c.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
         // Per-chat settings rows would otherwise stay behind forever.
@@ -1460,12 +1474,14 @@ pub fn apply_assistant(
                 preset.model,
                 preset.reasoning_effort,
                 preset.tools_json,
-                preset.knowledge_base_id,
+                preset.knowledge_base_id.clone(),
                 preset.temperature,
                 db::now(),
                 conversation_id
             ],
         )?;
+        let bases: Vec<String> = preset.knowledge_base_id.into_iter().collect();
+        db::set_conversation_knowledge_bases(c, &conversation_id, &bases)?;
         db::get_conversation(c, &conversation_id)?
             .ok_or(rusqlite::Error::QueryReturnedNoRows)
     })

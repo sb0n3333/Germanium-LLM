@@ -49,6 +49,8 @@ pub struct KnowledgeHit {
     pub source: String,
     pub content: String,
     pub score: f32,
+    pub base_id: String,
+    pub base_name: String,
 }
 
 fn map_base(row: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeBase> {
@@ -143,10 +145,20 @@ pub fn delete_knowledge_base(state: State<'_, AppState>, id: String) -> Result<(
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM knowledge_chunks WHERE base_id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM conversation_knowledge_bases WHERE base_id = ?1",
+        params![id],
+    )
+    .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM knowledge_bases WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     conn.execute(
-        "UPDATE conversations SET knowledge_base_id = NULL WHERE knowledge_base_id = ?1",
+        "UPDATE conversations SET knowledge_base_id = (
+             SELECT base_id FROM conversation_knowledge_bases
+             WHERE conversation_id = conversations.id
+             ORDER BY rowid ASC LIMIT 1
+         )
+         WHERE knowledge_base_id = ?1",
         params![id],
     )
     .map_err(|e| e.to_string())?;
@@ -230,25 +242,10 @@ pub async fn search_knowledge(
 pub fn set_conversation_knowledge(
     state: State<'_, AppState>,
     id: String,
-    base_id: Option<String>,
-) -> Result<Option<String>, String> {
+    base_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let value = base_id.filter(|v| !v.trim().is_empty());
-    conn.execute(
-        "UPDATE conversations SET knowledge_base_id = ?1, updated_at = ?2 WHERE id = ?3",
-        params![value, db::now(), id],
-    )
-    .map_err(|e| e.to_string())?;
-    let saved: Option<String> = conn
-        .query_row(
-            "SELECT knowledge_base_id FROM conversations WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .flatten();
-    Ok(saved)
+    db::set_conversation_knowledge_bases(&conn, &id, &base_ids).map_err(|e| e.to_string())
 }
 
 fn chunk_text(text: &str) -> Vec<String> {
@@ -339,82 +336,183 @@ async fn search(
     query: &str,
     limit: usize,
 ) -> Result<Vec<KnowledgeHit>, String> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
+    let ids = [base_id.to_string()];
+    let (hits, errors) = search_many(state, &ids, query, limit).await;
+    if hits.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
     }
-    let (provider_id, model) = {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT provider_id, model FROM knowledge_bases WHERE id = ?1",
-            params![base_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "knowledge base not found".to_string())?
-    };
-    let query_vector = embed(state, &provider_id, &model, &[query.to_string()])
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| "empty query embedding".to_string())?;
+    Ok(hits)
+}
 
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare("SELECT source, content, embedding, dims FROM knowledge_chunks WHERE base_id = ?1")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![base_id], |row| {
+async fn search_many(
+    state: &AppState,
+    base_ids: &[String],
+    query: &str,
+    limit: usize,
+) -> (Vec<KnowledgeHit>, Vec<String>) {
+    let query = query.trim();
+    if query.is_empty() || base_ids.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut hits: Vec<KnowledgeHit> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut vectors: std::collections::HashMap<(String, String), Vec<f32>> =
+        std::collections::HashMap::new();
+
+    for base_id in base_ids {
+        let base = {
+            let conn = match state.db.lock() {
+                Ok(conn) => conn,
+                Err(error) => {
+                    errors.push(error.to_string());
+                    continue;
+                }
+            };
+            conn.query_row(
+                "SELECT name, provider_id, model FROM knowledge_bases WHERE id = ?1",
+                params![base_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+        };
+        let (base_name, provider_id, model) = match base {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                errors.push(format!("knowledge base '{base_id}' not found"));
+                continue;
+            }
+            Err(error) => {
+                errors.push(error.to_string());
+                continue;
+            }
+        };
+
+        let key = (provider_id.clone(), model.clone());
+        let query_vector = if let Some(cached) = vectors.get(&key) {
+            cached.clone()
+        } else {
+            match embed(state, &provider_id, &model, &[query.to_string()]).await {
+                Ok(mut list) => match list.pop() {
+                    Some(vector) => {
+                        vectors.insert(key, vector.clone());
+                        vector
+                    }
+                    None => {
+                        errors.push(format!("{base_name}: empty query embedding"));
+                        continue;
+                    }
+                },
+                Err(error) => {
+                    errors.push(format!("{base_name}: {error}"));
+                    continue;
+                }
+            }
+        };
+
+        let conn = match state.db.lock() {
+            Ok(conn) => conn,
+            Err(error) => {
+                errors.push(error.to_string());
+                continue;
+            }
+        };
+        let mut stmt = match conn
+            .prepare("SELECT source, content, embedding, dims FROM knowledge_chunks WHERE base_id = ?1")
+        {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                errors.push(error.to_string());
+                continue;
+            }
+        };
+        let rows = match stmt.query_map(params![base_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
                 row.get::<_, i64>(3)?,
             ))
-        })
-        .map_err(|e| e.to_string())?;
-    let mut hits: Vec<KnowledgeHit> = Vec::new();
-    for row in rows {
-        let (source, content, blob, dims) = row.map_err(|e| e.to_string())?;
-        if dims as usize != query_vector.len() {
-            continue;
-        }
-        let vector = blob_to_vector(&blob);
-        let score = cosine(&query_vector, &vector);
-        if score > 0.05 {
-            hits.push(KnowledgeHit {
-                source,
-                content,
-                score,
-            });
+        }) {
+            Ok(rows) => rows,
+            Err(error) => {
+                errors.push(error.to_string());
+                continue;
+            }
+        };
+        for row in rows {
+            let (source, content, blob, dims) = match row {
+                Ok(row) => row,
+                Err(error) => {
+                    errors.push(error.to_string());
+                    continue;
+                }
+            };
+            if dims as usize != query_vector.len() {
+                continue;
+            }
+            let vector = blob_to_vector(&blob);
+            let score = cosine(&query_vector, &vector);
+            if score > 0.05 {
+                hits.push(KnowledgeHit {
+                    source,
+                    content,
+                    score,
+                    base_id: base_id.clone(),
+                    base_name: base_name.clone(),
+                });
+            }
         }
     }
+
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     hits.truncate(limit);
-    Ok(hits)
+    (hits, errors)
 }
 
-/// Prompt section injected into the chat system prompt when a knowledge base is
-/// attached to the conversation.
-pub async fn prompt_section(state: &AppState, base_id: &str, query: &str) -> Option<String> {
-    let hits = search(state, base_id, query, 5).await.ok()?;
+/// Prompt section injected into the chat system prompt when one or more
+/// knowledge bases are attached to the conversation.
+pub async fn prompt_section(
+    state: &AppState,
+    base_ids: &[String],
+    query: &str,
+) -> Result<Option<String>, String> {
+    let (hits, errors) = search_many(state, base_ids, query, 8).await;
     if hits.is_empty() {
-        return None;
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        return Ok(None);
     }
     let mut text = String::from(
         "\n\n## Knowledge base context\n\
-         The following excerpts were retrieved from the user's knowledge base. Use them when relevant \
-         and cite the source name in brackets.\n",
+         The following excerpts were retrieved from the user's knowledge bases. Use them when relevant \
+         and cite the source name (and knowledge base name when several are attached) in brackets.\n",
     );
+    if !errors.is_empty() {
+        text.push_str(&format!(
+            "\nSome knowledge bases could not be searched: {}. Mention this to the user if the answer seems incomplete.\n",
+            errors.join("; ")
+        ));
+    }
     for hit in hits {
+        let label = if hit.base_name.trim().is_empty() {
+            hit.source
+        } else {
+            format!("{} — {}", hit.source, hit.base_name)
+        };
         text.push_str(&format!(
             "\n### {}\n{}\n",
-            hit.source,
+            label,
             hit.content.chars().take(4000).collect::<String>()
         ));
     }
-    Some(text)
+    Ok(Some(text))
 }
 
 async fn embed(

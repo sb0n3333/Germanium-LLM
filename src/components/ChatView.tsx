@@ -2726,7 +2726,7 @@ async function readAttachments(files: ArrayLike<File>): Promise<Attachment[]> {
       }
     } else if (
       file.type.startsWith("text/") ||
-      /\.(txt|md|markdown|json|csv|log|ya?ml|xml|html|css|js|ts|tsx|jsx|py|rs|go|java|c|cpp|h|sh|ps1)$/i.test(
+      /\.(txt|text|md|markdown|mdx|json|jsonl|ndjson|csv|tsv|log|ya?ml|toml|ini|cfg|conf|properties|env|xml|svg|html|htm|xhtml|css|scss|less|js|mjs|cjs|ts|tsx|jsx|vue|svelte|py|pyw|rs|go|java|kt|kts|scala|cs|vb|rb|php|pl|lua|r|swift|dart|c|h|cc|cpp|cxx|hpp|hh|sh|bash|zsh|fish|ps1|psm1|bat|cmd|sql|graphql|gql|proto|rst|adoc|asciidoc|org|tex|latex|bib|srt|vtt|ass|ssa|eml|mbox|diff|patch|gradle)$/i.test(
         file.name,
       )
     ) {
@@ -2778,16 +2778,26 @@ function annotateAttachments(
   });
 }
 
-const DOCUMENT_EXTENSIONS = /\.(pdf|docx|odt|xlsx|xlsm|pptx|epub|rtf)$/i;
+const DOCUMENT_EXTENSIONS =
+  /\.(pdf|docx|docm|dotx|odt|odp|xlsx|xlsm|xltx|xltm|xlsb|xls|ods|pptx|pptm|potx|epub|rtf|html|htm|xhtml)$/i;
 const DOCUMENT_MIMES = new Set([
   "application/pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.ms-word.document.macroenabled.12",
   "application/vnd.oasis.opendocument.text",
+  "application/vnd.oasis.opendocument.presentation",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-excel.sheet.macroenabled.12",
+  "application/vnd.ms-excel",
+  "application/vnd.ms-excel.sheet.binary.macroenabled.12",
+  "application/vnd.oasis.opendocument.spreadsheet",
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.ms-powerpoint.presentation.macroenabled.12",
   "application/epub+zip",
   "application/rtf",
   "text/rtf",
+  "text/html",
+  "application/xhtml+xml",
 ]);
 
 function isDocumentFile(file: File): boolean {
@@ -2819,7 +2829,7 @@ function documentWarnings(
 }
 
 const ATTACHMENT_ACCEPT =
-  "image/*,audio/*,video/*,text/*,.md,.markdown,.json,.csv,.log,.yml,.yaml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.py,.rs,.go,.java,.c,.cpp,.h,.sh,.ps1,.pdf,.docx,.odt,.xlsx,.xlsm,.pptx,.epub,.rtf,.mp4,.m4v,.webm,.mov,.mkv,.avi,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac";
+  "image/*,audio/*,video/*,text/*,.md,.markdown,.mdx,.json,.jsonl,.csv,.tsv,.log,.yml,.yaml,.toml,.ini,.cfg,.conf,.properties,.xml,.html,.htm,.xhtml,.css,.scss,.less,.js,.mjs,.cjs,.ts,.tsx,.jsx,.vue,.svelte,.py,.rs,.go,.java,.kt,.cs,.c,.cpp,.h,.hpp,.sh,.bash,.ps1,.bat,.cmd,.sql,.tex,.rst,.srt,.vtt,.pdf,.docx,.docm,.dotx,.odt,.odp,.xlsx,.xlsm,.xltx,.xltm,.xlsb,.xls,.ods,.pptx,.pptm,.potx,.epub,.rtf,.mp4,.m4v,.webm,.mov,.mkv,.avi,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac";
 
 // Inline data URLs travel inside the request, so video is capped far below
 // what the file dialog would happily let you pick.

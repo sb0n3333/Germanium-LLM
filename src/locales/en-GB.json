@@ -273,7 +273,7 @@
   "knowledge.indexed": "Indexed {count} chunks",
   "knowledge.pasted": "Pasted text",
   "knowledge.noEmbeddingModels": "No embedding models — enable an embedding model in Settings → Models.",
-  "knowledge.attach": "Knowledge base for this chat",
+  "knowledge.attach": "Knowledge bases for this chat",
   "knowledge.none": "No knowledge",
   "images.title": "Image generation",
   "images.prompt": "Prompt",
@@ -821,5 +821,8 @@
   "settings.wallpaperFit.fit": "Fit",
   "settings.wallpaperFit.stretch": "Stretch",
   "settings.wallpaperFit.center": "Center",
-  "settings.wallpaperFit.tile": "Tile"
+  "settings.wallpaperFit.tile": "Tile",
+  "knowledge.selectedCount": "{count} selected",
+  "knowledge.attachHint": "Check one or more knowledge bases. Excerpts from all selected bases are added to the model context.",
+  "knowledge.formatsHint": "Supported files: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML and plain text formats (TXT, Markdown, CSV, JSON, YAML, XML, code and others)."
 }

@@ -32,6 +32,7 @@ jsonwebtoken = "9"
 keyring = { version = "3", features = ["windows-native"] }
 scraper = "0.20"
 quick-xml = "0.37"
+encoding_rs = "0.8"
 pdf-extract = "0.12"
 lopdf = "0.34"
 zip = { version = "~2.1", default-features = false, features = ["deflate"] }

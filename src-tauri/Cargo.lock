@@ -1606,6 +1606,7 @@ dependencies = [
  "calamine",
  "chrono",
  "discord-rich-presence",
+ "encoding_rs",
  "futures-util",
  "image",
  "jsonwebtoken",

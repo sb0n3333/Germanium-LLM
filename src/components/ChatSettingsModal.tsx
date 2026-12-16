@@ -3,7 +3,7 @@ import { X } from "lucide-react";
 import { api, type PermissionEntry } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useStore } from "../store";
-import { Button, IconButton, Input, Select, Textarea } from "./ui";
+import { Button, cx, IconButton, Input, Select, Textarea } from "./ui";
 
 const TOOLS = [
   ["webSearch", "tools.webSearch"],
@@ -133,6 +133,19 @@ export function ChatSettingsModal() {
       conv.id,
       JSON.stringify({ ...overrides, [key]: value }),
     );
+  };
+
+  const selectedBases =
+    conv.knowledgeBaseIds && conv.knowledgeBaseIds.length > 0
+      ? conv.knowledgeBaseIds
+      : conv.knowledgeBaseId
+        ? [conv.knowledgeBaseId]
+        : [];
+  const toggleBase = (baseId: string, checked: boolean) => {
+    const next = checked
+      ? Array.from(new Set([...selectedBases, baseId]))
+      : selectedBases.filter((value) => value !== baseId);
+    void setConversationKnowledge(conv.id, next);
   };
 
   return (
@@ -400,25 +413,45 @@ export function ChatSettingsModal() {
           </section>
 
           {bases.length > 0 && (
-            <label className="block space-y-1">
-              <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
-                {t("knowledge.attach")}
-              </span>
-              <Select
-                value={conv.knowledgeBaseId ?? ""}
-                onChange={(e) =>
-                  void setConversationKnowledge(conv.id, e.target.value || null)
-                }
-                className="w-full"
-              >
-                <option value="">{t("knowledge.none")}</option>
-                {bases.map((base) => (
-                  <option key={base.id} value={base.id}>
-                    {base.name}
-                  </option>
-                ))}
-              </Select>
-            </label>
+            <section className="space-y-1.5">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+                  {t("knowledge.attach")}
+                </span>
+                {selectedBases.length > 0 && (
+                  <span className="text-[10.5px] text-[var(--text-faint)]">
+                    {t("knowledge.selectedCount", { count: selectedBases.length })}
+                  </span>
+                )}
+              </div>
+              <div className="grid gap-1 sm:grid-cols-2">
+                {bases.map((base) => {
+                  const checked = selectedBases.includes(base.id);
+                  return (
+                    <label
+                      key={base.id}
+                      className={cx(
+                        "flex cursor-pointer items-center gap-2 rounded-md border px-2 py-1.5 text-[11.5px]",
+                        checked
+                          ? "border-[var(--accent)] text-[var(--text)]"
+                          : "border-[var(--border)] text-[var(--text-muted)]",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => toggleBase(base.id, e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[var(--accent)]"
+                      />
+                      <span className="min-w-0 flex-1 truncate">{base.name}</span>
+                    </label>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] leading-relaxed text-[var(--text-faint)]">
+                {t("knowledge.attachHint")}
+              </p>
+            </section>
           )}
 
           <section className="grid grid-cols-2 gap-2 border-t border-[var(--border)] pt-3">

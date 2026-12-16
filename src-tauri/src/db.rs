@@ -209,6 +209,15 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_base
             ON knowledge_chunks(base_id, source);
+
+        CREATE TABLE IF NOT EXISTS conversation_knowledge_bases (
+            conversation_id TEXT NOT NULL,
+            base_id         TEXT NOT NULL,
+            PRIMARY KEY (conversation_id, base_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_conversation_knowledge_base
+            ON conversation_knowledge_bases(base_id);
         "#,
     )?;
 
@@ -304,6 +313,17 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
     migrate_message_tree(conn);
     migrate_messages_fts(conn);
     migrate_user_message_steps(conn);
+    // Older builds stored a single knowledge base id on the conversation row.
+    // Seed the join table once; after that the legacy column mirrors the first
+    // selected base so exports and presets keep working.
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO conversation_knowledge_bases (conversation_id, base_id)
+         SELECT c.id, c.knowledge_base_id
+         FROM conversations c
+         JOIN knowledge_bases b ON b.id = c.knowledge_base_id
+         WHERE c.knowledge_base_id IS NOT NULL AND c.knowledge_base_id != ''",
+        [],
+    );
 
     seed(conn)?;
     migrate_default_assistant(conn);
@@ -698,7 +718,10 @@ pub struct Conversation {
     pub custom_prompt: Option<String>,
     pub active_leaf_id: Option<String>,
     pub tool_state: Option<String>,
+    /// Legacy single-base column, kept in sync with the first selected base.
     pub knowledge_base_id: Option<String>,
+    /// All knowledge bases attached to this conversation.
+    pub knowledge_base_ids: Vec<String>,
     pub pinned: bool,
     pub folder_id: Option<String>,
     pub tags: Vec<String>,
@@ -949,6 +972,7 @@ fn conversation_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
         active_leaf_id: r.get(13)?,
         tool_state: r.get(14)?,
         knowledge_base_id: r.get(15)?,
+        knowledge_base_ids: Vec::new(),
         pinned: r.get::<_, i64>(16)? != 0,
         folder_id: r.get(17)?,
         tags,
@@ -958,6 +982,69 @@ fn conversation_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
     })
 }
 
+pub fn conversation_knowledge_ids(
+    conn: &Connection,
+    conversation_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT base_id FROM conversation_knowledge_bases
+         WHERE conversation_id = ?1 ORDER BY rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![conversation_id], |row| row.get(0))?;
+    rows.collect()
+}
+
+fn fill_conversation_knowledge(
+    conn: &Connection,
+    mut conversation: Conversation,
+) -> rusqlite::Result<Conversation> {
+    conversation.knowledge_base_ids =
+        conversation_knowledge_ids(conn, &conversation.id)?;
+    if conversation.knowledge_base_id.is_none() {
+        conversation.knowledge_base_id = conversation.knowledge_base_ids.first().cloned();
+    }
+    Ok(conversation)
+}
+
+/// Replace the selected knowledge bases for a conversation. Missing or empty
+/// ids are ignored; returns the ids that were actually attached.
+pub fn set_conversation_knowledge_bases(
+    conn: &Connection,
+    conversation_id: &str,
+    base_ids: &[String],
+) -> rusqlite::Result<Vec<String>> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM conversation_knowledge_bases WHERE conversation_id = ?1",
+        params![conversation_id],
+    )?;
+    for base_id in base_ids {
+        let trimmed = base_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO conversation_knowledge_bases (conversation_id, base_id)
+             SELECT ?1, id FROM knowledge_bases WHERE id = ?2",
+            params![conversation_id, trimmed],
+        )?;
+    }
+    let saved: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT base_id FROM conversation_knowledge_bases
+             WHERE conversation_id = ?1 ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<String>>>()?
+    };
+    tx.execute(
+        "UPDATE conversations SET knowledge_base_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![saved.first(), now(), conversation_id],
+    )?;
+    tx.commit()?;
+    Ok(saved)
+}
+
 pub fn list_conversations(conn: &Connection) -> rusqlite::Result<Vec<Conversation>> {
     let sql = format!(
         "SELECT {CONVERSATION_COLUMNS} FROM conversations
@@ -965,12 +1052,27 @@ pub fn list_conversations(conn: &Connection) -> rusqlite::Result<Vec<Conversatio
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], conversation_from_row)?;
-    rows.collect()
+    let mut conversations = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for conversation in &mut conversations {
+        conversation.knowledge_base_ids =
+            conversation_knowledge_ids(conn, &conversation.id)?;
+        if conversation.knowledge_base_id.is_none() {
+            conversation.knowledge_base_id = conversation.knowledge_base_ids.first().cloned();
+        }
+    }
+    Ok(conversations)
 }
 
 pub fn get_conversation(conn: &Connection, id: &str) -> rusqlite::Result<Option<Conversation>> {
     let sql = format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1");
-    conn.query_row(&sql, params![id], conversation_from_row).optional()
+    let conversation = conn
+        .query_row(&sql, params![id], conversation_from_row)
+        .optional()?;
+    match conversation {
+        Some(conversation) => fill_conversation_knowledge(conn, conversation).map(Some),
+        None => Ok(None),
+    }
 }
 
 pub fn list_messages(conn: &Connection, conversation_id: &str) -> rusqlite::Result<Vec<Message>> {

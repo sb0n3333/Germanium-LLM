@@ -47,6 +47,7 @@ pub struct ExportedConversation {
     pub temperature: Option<f64>,
     pub tool_state: Option<String>,
     pub knowledge_base_id: Option<String>,
+    pub knowledge_base_ids: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -79,6 +80,7 @@ fn export_payload(conn: &Connection, conversation_id: &str) -> Result<Conversati
             temperature: conversation.temperature,
             tool_state: conversation.tool_state,
             knowledge_base_id: conversation.knowledge_base_id,
+            knowledge_base_ids: conversation.knowledge_base_ids,
             created_at: conversation.created_at,
             updated_at: conversation.updated_at,
         },
@@ -282,6 +284,13 @@ fn import_payload(conn: &Connection, parsed: ConversationExport) -> Result<Strin
         let conversation_id = uuid::Uuid::new_v4().to_string();
         let created = parsed.conversation.created_at.max(1);
         let updated = parsed.conversation.updated_at.max(created);
+        let mut knowledge_ids = parsed.conversation.knowledge_base_ids.clone();
+        if knowledge_ids.is_empty() {
+            if let Some(base_id) = parsed.conversation.knowledge_base_id.clone() {
+                knowledge_ids.push(base_id);
+            }
+        }
+        let primary_knowledge = knowledge_ids.first().cloned();
         tx.execute(
             "INSERT INTO conversations
                 (id, title, provider_id, model, mode, custom_prompt, reasoning_effort,
@@ -305,12 +314,20 @@ fn import_payload(conn: &Connection, parsed: ConversationExport) -> Result<Strin
                 parsed.conversation.reasoning_effort,
                 parsed.conversation.temperature.map(|value| value.clamp(0.0, 2.0)),
                 parsed.conversation.tool_state,
-                parsed.conversation.knowledge_base_id,
+                primary_knowledge,
                 created,
                 updated
             ],
         )
         .map_err(|e| e.to_string())?;
+        for base_id in &knowledge_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO conversation_knowledge_bases (conversation_id, base_id)
+                 SELECT ?1, id FROM knowledge_bases WHERE id = ?2",
+                params![conversation_id, base_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         let mut id_map: HashMap<String, String> = HashMap::new();
         let mut leaf: Option<String> = None;

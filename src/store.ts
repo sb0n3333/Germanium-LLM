@@ -390,7 +390,7 @@ type Store = {
   ) => Promise<void>;
   setConversationKnowledge: (
     conversationId: string,
-    baseId: string | null,
+    baseIds: string[],
   ) => Promise<void>;
 
   loadUsdRate: () => Promise<void>;
@@ -1072,13 +1072,17 @@ export const useStore = create<Store>((set, get) => ({
     }
   },
 
-  setConversationKnowledge: async (conversationId, baseId) => {
+  setConversationKnowledge: async (conversationId, baseIds) => {
     try {
-      const saved = await api.setConversationKnowledge(conversationId, baseId);
+      const saved = await api.setConversationKnowledge(conversationId, baseIds);
       set({
         conversations: get().conversations.map((conversation) =>
           conversation.id === conversationId
-            ? { ...conversation, knowledgeBaseId: saved }
+            ? {
+                ...conversation,
+                knowledgeBaseIds: saved,
+                knowledgeBaseId: saved[0] ?? null,
+              }
             : conversation,
         ),
       });
