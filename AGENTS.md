@@ -184,7 +184,7 @@ OpenAI-compatible servers disagree on how thinking is disabled, so exactly one s
 - Git (`git.rs`): wraps the system `git.exe` with the project root as `-C`. Commands: `git_status` (porcelain v1), `git_diff`, `git_stage`, `git_unstage`, `git_commit`, `git_branches`, `git_checkout`, `git_restore`. The Git dock tab has a branch switcher, stage-all, per-file stage/unstage/undo and an inline diff viewer.
 - Aero glass (`index.css`, `store.ts`): `backdrop-filter: blur(var(--aero-blur)) saturate(1.6)` on Aero chrome; `--aero-tint` and `--aero-blur` are set on `<html>` from `Settings в†’ General`.
 - Tray (`tray.rs`): `TrayIconBuilder::with_id("main")` with Show/Hide/Quit menu; window `CloseRequested` is prevented and the window hidden so background jobs (tasks scheduler, chats) keep running.
-- Sidebar conversations are draggable; folder headers and the unfiled area are drop targets calling `setConversationFolder`. `run_opencode` in `chat.rs` performs one request per step, reloads the conversation from `settings["opencode.steps.<requestId>"]`, persists tool steps with a `status` field via `db::set_message_steps`, and uses 12 s idle / 90 s tool timeouts. Only the OpenAI-compatible adapter uses it; others fall back to Classic. Checkpoints are not auto-resumed after restart.
+- Sidebar conversations are draggable; folder headers and the unfiled area are drop targets calling `setConversationFolder`. `run_opencode` in `chat.rs` performs one request per step, reloads the conversation from `settings["opencode.steps.<requestId>"]`, records reasoning/text segments and tool steps into the message timeline like the classic loop, and uses 12 s idle / 90 s tool timeouts. Only the OpenAI-compatible adapter uses it; others fall back to Classic. Checkpoints are not auto-resumed after restart.
 - Stepwise tool mode (`tools.executionMode`): 12 s stream-idle timeout, 90 s per-tool timeout, cancel checked before each tool; Classic uses 45 s / 300 s.
 - LSP (`lsp.rs`, 0.2.1.1+): stdio JSON-RPC client with `Content-Length` framing, `initialize`/`initialized` handshake and a reader thread that caches `textDocument/publishDiagnostics`. One server per conversation, stored in `AppState.lsp`; presets rust-analyzer / typescript-language-server --stdio / pylsp, plus `settings["lsp.command"]` for a custom command. The Problems tab starts/stops it, opens up to 60 matching project files and renders cached diagnostics. `patch.rs` and the host write/edit tools call `lsp::did_change` for previously opened files, and clicking a diagnostic opens the file viewer at the exact line.
 - Verification (`verify.rs`): per-chat command in `settings["verify.command.<conversationId>"]`, global fallback `settings["verify.command"]`, run through PowerShell in the project root with a 300 s timeout. The `verify_run` agent tool and the Problems tab use it. Problems parses `file:line: message` output; it is not an LSP client.
@@ -210,7 +210,7 @@ OpenAI-compatible servers disagree on how thinking is disabled, so exactly one s
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.4)
+## Current state (0.2.4.1)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
@@ -234,6 +234,7 @@ Release history:
 - **0.2.3.3** fixes reasoning-off quality: a switch that answered normally while still streaming thinking is no longer stored as accepted, it is marked ineffective per endpoint and model and skipped; when nothing is left no reasoning field is sent, so the model keeps its default thinking budget, and that thinking is shown and persisted instead of silently dropped.
 - **0.2.3.5** sends document attachments as a raw IPC body instead of a base64 data URL inside JSON, so large files reach the parser at all, removes the frontend's own 20 MB document cap, keeps the base64 command for knowledge-base imports, and shows the real extraction error in the attachment chip instead of a generic label.
 - **0.2.3.4** fixes PDF attachments: `pdf-extract` moves from 0.7 to 0.12 (the old parser failed or panicked on ordinary modern files), the parser call is wrapped in `catch_unwind`, and document extraction no longer caps file size, archive expansion or extracted length.
+- **0.2.4.1** fixes the OpenCode-Variant (`run_opencode`) transcript: it records reasoning and intermediate text segments before each tool round and keeps the interrupted round's partial text/reasoning on stop, so the persisted timeline matches what was streamed; it no longer writes in-flight tool steps onto the user message row (a one-time `migration.user_message_steps_v1` clears old leftovers).
 - **0.2.4** ports opencode's timeline scrolling and tool presentation: the follow state machine (`src/lib/chatScroll.ts`), pre-paint pinning and detached anchor compensation, measured message heights for the lazy window, runs of tool calls folded into one "Used N …" row with a sticky header and a rail column with one-line rows (thoughts with duration, read/shell/edit rows with their details on click), disclosure state kept outside React, and a jump-to-latest button driven by the follow state. `en-GB`, `ru-RU`, `en-US`, `de-DE`, `uk-UA` and `be-BY` all carry the `steps.*` and jump strings.
 
 Tool execution modes in `tools.rs`:
@@ -245,7 +246,7 @@ Tool execution modes in `tools.rs`:
 
 | Version | Scope |
 |---------|-------|
-| **0.2.4** | Chat scrolling and tool timeline reworked after opencode; all locales updated |
+| **0.2.4.1** | OpenCode-Variant keeps reasoning/text segments and partial output on stop; user-message step leftovers cleared |
 
 ### Still experimental in 0.2.1.7
 

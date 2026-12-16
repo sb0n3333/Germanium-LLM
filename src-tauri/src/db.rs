@@ -303,10 +303,25 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
     let _ = reclassify_models(conn);
     migrate_message_tree(conn);
     migrate_messages_fts(conn);
+    migrate_user_message_steps(conn);
 
     seed(conn)?;
     migrate_default_assistant(conn);
     Ok(())
+}
+
+/// The OpenCode-Variant path used to write its in-flight tool steps onto the
+/// user message row. User messages never render steps, so clear the leftovers.
+fn migrate_user_message_steps(conn: &Connection) {
+    const KEY: &str = "migration.user_message_steps_v1";
+    if get_setting(conn, KEY).is_some() {
+        return;
+    }
+    let _ = conn.execute(
+        "UPDATE messages SET steps_json = '[]' WHERE role = 'user' AND steps_json != '[]'",
+        [],
+    );
+    let _ = set_setting(conn, KEY, "1");
 }
 
 /// Fill the external-content FTS index from messages that existed before FTS
@@ -727,20 +742,6 @@ pub struct MessageStep {
 
 fn default_step_status() -> String {
     "completed".to_string()
-}
-
-pub fn set_message_steps(
-    conn: &Connection,
-    id: &str,
-    steps: &[MessageStep],
-) -> rusqlite::Result<()> {
-    let raw = serde_json::to_string(steps)
-        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-    conn.execute(
-        "UPDATE messages SET steps_json = ?1 WHERE id = ?2",
-        params![raw, id],
-    )?;
-    Ok(())
 }
 
 #[derive(Serialize, Clone)]

@@ -6068,12 +6068,6 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
     let mut usage_output = 0i64;
     let mut verify_attempts = 0u32;
 
-    let persist_steps = |steps: &[MessageStep]| {
-        if let Ok(conn) = job.db.lock() {
-            let _ = db::set_message_steps(&conn, &job.user_message_id, steps);
-        }
-    };
-
     for _ in 0..job.max_rounds {
         if job.cancel.load(Ordering::SeqCst) {
             cancelled = true;
@@ -6240,6 +6234,8 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             break;
         }
         if round_cancelled {
+            final_content = content;
+            final_thinking = thinking;
             cancelled = true;
             break;
         }
@@ -6287,6 +6283,14 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             break;
         }
 
+        // Record reasoning and intermediate text before this round's tool
+        // calls, so the persisted timeline keeps everything that was shown
+        // while streaming (and survives a stop).
+        if job.reasoning_visible() {
+            job.record_segment("reasoning", &thinking);
+        }
+        job.record_segment("text", &content);
+
         messages.push(json!({
             "role": "assistant",
             "content": content,
@@ -6297,7 +6301,6 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             })).collect::<Vec<_>>()
         }));
 
-        let mut steps: Vec<MessageStep> = Vec::new();
         let mut results = Vec::new();
         for (id, name, args) in &ordered {
             if job.cancel.load(Ordering::SeqCst) {
@@ -6311,29 +6314,13 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             if allowed && background {
                 StreamJob::apply_background(name, &mut arguments);
             }
-            let mut step = MessageStep {
-                kind: "tool".to_string(),
-                name: name.clone(),
-                args: args.clone(),
-                output: String::new(),
-                denied: !allowed,
-                duration_ms: None,
-                diff: None,
-                status: "running".to_string(),
-            };
-            steps.push(step.clone());
-            persist_steps(&steps);
             let output = if allowed {
                 job.run_tool(id, name, &arguments).await
             } else {
                 "Tool call denied by user.".to_string()
             };
-            step.output = output.chars().take(300).collect();
-            step.duration_ms = Some(started.elapsed().as_millis() as i64);
-            step.status = if allowed { "completed" } else { "denied" }.to_string();
-            if let Some(last) = steps.last_mut() { *last = step.clone(); }
-            persist_steps(&steps);
-            job.emit_tool_result(id, name, &arguments, &output, !allowed, step.duration_ms.unwrap_or(0));
+            let duration_ms = started.elapsed().as_millis() as i64;
+            job.emit_tool_result(id, name, &arguments, &output, !allowed, duration_ms);
             results.push(json!({
                 "role": "tool",
                 "tool_call_id": id,
