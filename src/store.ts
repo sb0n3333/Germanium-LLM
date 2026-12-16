@@ -28,6 +28,7 @@ import { matchesModelType } from "./lib/modelNames";
 import { findRoleTarget, type ModelRoleKey } from "./lib/modelRoles";
 
 export type Theme = "dark" | "light" | "system" | "milk" | "custom";
+export type WallpaperFit = "fill" | "fit" | "stretch" | "center" | "tile";
 export type StylePack =
   | "flat"
   | "aero"
@@ -312,6 +313,11 @@ type Store = {
   profile: { name: string; avatar: string | null };
   setProfileName: (name: string) => void;
   setProfileAvatar: (avatar: string | null) => void;
+
+  chatWallpaper: string | null;
+  chatWallpaperFit: WallpaperFit;
+  setChatWallpaper: (wallpaper: string | null) => void;
+  setChatWallpaperFit: (fit: WallpaperFit) => void;
 
   theme: Theme;
   customTheme: ThemeColors;
@@ -653,6 +659,17 @@ function loadProfile(): { name: string; avatar: string | null } {
   };
 }
 
+function loadWallpaperFit(): WallpaperFit {
+  const stored = localStorage.getItem("germanium.chatWallpaperFit");
+  return stored === "fill" ||
+    stored === "fit" ||
+    stored === "stretch" ||
+    stored === "center" ||
+    stored === "tile"
+    ? stored
+    : "fill";
+}
+
 function firstChatModel(models: Model[], providerId: string): string | null {
   return (
     models.find(
@@ -737,6 +754,8 @@ export const useStore = create<Store>((set, get) => ({
   editAttachments: {},
 
   profile: loadProfile(),
+  chatWallpaper: localStorage.getItem("germanium.chatWallpaper") || null,
+  chatWallpaperFit: loadWallpaperFit(),
 
   theme: loadTheme(),
   stylePack: loadStylePack(),
@@ -2253,6 +2272,24 @@ export const useStore = create<Store>((set, get) => ({
     if (avatar) localStorage.setItem("germanium.profileAvatar", avatar);
     else localStorage.removeItem("germanium.profileAvatar");
     set((s) => ({ profile: { ...s.profile, avatar } }));
+  },
+
+  setChatWallpaper: (wallpaper) => {
+    if (wallpaper) {
+      try {
+        localStorage.setItem("germanium.chatWallpaper", wallpaper);
+      } catch {
+        throw new Error("wallpaper storage full");
+      }
+    } else {
+      localStorage.removeItem("germanium.chatWallpaper");
+    }
+    set({ chatWallpaper: wallpaper });
+  },
+
+  setChatWallpaperFit: (chatWallpaperFit) => {
+    localStorage.setItem("germanium.chatWallpaperFit", chatWallpaperFit);
+    set({ chatWallpaperFit });
   },
 
   setUiScale: (scale) => {

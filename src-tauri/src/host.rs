@@ -241,6 +241,7 @@ pub fn list_files(settings: &HostSettings, raw: &str) -> Result<String, String> 
     Ok(truncate(out))
 }
 
+#[allow(dead_code)]
 pub fn read_file(settings: &HostSettings, raw: &str) -> Result<String, String> {
     let path = resolve_existing(raw, settings)?;
     if !path.is_file() {
@@ -264,6 +265,70 @@ pub fn read_file(settings: &HostSettings, raw: &str) -> Result<String, String> {
     if truncated {
         out.push_str("\n… [file truncated]");
     }
+    Ok(out)
+}
+
+/// Read a host file with 1-based numbered lines and paging. Large files are no
+/// longer rejected; they are read page by page (default 2000 lines per page).
+pub fn read_file_page(
+    settings: &HostSettings,
+    raw: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<String, String> {
+    let path = resolve_existing(raw, settings)?;
+    if !path.is_file() {
+        return Err(format!("'{}' is not a file", path.display()));
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err("the file is larger than 64 MB".to_string());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read the file: {e}"))?;
+    let nul = bytes.iter().filter(|byte| **byte == 0).count();
+    if bytes.len() >= 64 && nul > bytes.len() / 20 {
+        return Err("the file looks binary and cannot be read as text".to_string());
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let all = if text.ends_with('\n') && !all.is_empty() {
+        &all[..all.len() - 1]
+    } else {
+        &all[..]
+    };
+    if all.is_empty() {
+        return Ok(String::new());
+    }
+    let start = offset.unwrap_or(1).max(1);
+    let want = limit.unwrap_or(2_000).clamp(1, 2_000);
+    let total = all.len();
+    let slice: Vec<String> = all
+        .iter()
+        .enumerate()
+        .skip(start - 1)
+        .take(want)
+        .map(|(index, line)| {
+            let line = if line.chars().count() > 2_000 {
+                line.chars().take(2_000).collect::<String>() + "…"
+            } else {
+                (*line).to_string()
+            };
+            format!("{}: {}", index + 1, line)
+        })
+        .collect();
+    let end = start - 1 + slice.len();
+    let mut out = slice.join("\n");
+    if end < total {
+        out.push_str(&format!(
+            "\n\n[{} more lines; next offset = {}]",
+            total - end,
+            end + 1
+        ));
+    }
+    let _ = MAX_READ;
     Ok(out)
 }
 

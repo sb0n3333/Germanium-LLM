@@ -184,6 +184,7 @@ export type ToolStep = {
   args: string;
   output: string;
   denied: boolean;
+  status?: string;
   durationMs: number | null;
   diff: DiffStat | null;
 };

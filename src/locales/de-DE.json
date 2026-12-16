@@ -351,5 +351,22 @@
   "steps.tool.plan_update": "Plan",
   "steps.tool.verify_run": "Prüfen",
   "steps.tool.background_status": "Hintergrund",
-  "chat.jumpToLatest": "Zum Neuesten springen"
+  "chat.jumpToLatest": "Zum Neuesten springen",
+  "steps.error": "Fehler",
+  "steps.aborted": "gestoppt",
+  "steps.running": "läuft",
+  "steps.tool.workspace_glob": "Projektdateien finden",
+  "steps.tool.workspace_edit_file": "Projektdatei bearbeiten",
+  "steps.tool.workspace_write_file": "Projektdatei schreiben",
+  "steps.tool.patch": "Projektdateien patchen",
+  "settings.chatWallpaper": "Chat-Hintergrund",
+  "settings.chatWallpaperHint": "Wählen Sie ein Hintergrundbild für den Chatbereich und dessen Anordnung, wie in der Windows-Personalisierung.",
+  "settings.chooseWallpaper": "Bild auswählen",
+  "settings.wallpaperError": "Das Bild konnte nicht gespeichert werden: Es ist zu groß für den lokalen Speicher.",
+  "settings.wallpaperFit": "Anordnung",
+  "settings.wallpaperFit.fill": "Ausfüllen",
+  "settings.wallpaperFit.fit": "Anpassen",
+  "settings.wallpaperFit.stretch": "Strecken",
+  "settings.wallpaperFit.center": "Zentriert",
+  "settings.wallpaperFit.tile": "Kacheln"
 }

@@ -1,6 +1,6 @@
 [package]
 name = "germanium"
-version = "0.2.4-1"
+version = "0.2.5"
 description = "Germanium вЂ” a minimalist local AI chat client"
 authors = ["sb0n3"]
 license = "GPL-2.0-or-later"
@@ -19,6 +19,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
 similar = "2"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "io-std"] }

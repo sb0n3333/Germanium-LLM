@@ -1,4 +1,5 @@
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import {
   ArrowDown,
   BookOpen,
@@ -53,6 +54,7 @@ import {
   useStore,
   type QueuedMessage,
   type TimelineItem,
+  type WallpaperFit,
 } from "../store";
 import { Markdown } from "./Markdown";
 import { ModelPicker } from "./ModelPicker";
@@ -73,9 +75,41 @@ import { VendorLogo } from "./VendorLogo";
 
 const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high"] as const;
 
+function chatWallpaperStyle(
+  url: string | null,
+  fit: WallpaperFit,
+): CSSProperties | undefined {
+  if (!url) return undefined;
+  const base: CSSProperties = {
+    backgroundImage: `url("${url.replace(/"/g, "%22")}")`,
+    backgroundRepeat: "no-repeat",
+    backgroundPosition: "center center",
+  };
+  switch (fit) {
+    case "fit":
+      return { ...base, backgroundSize: "contain" };
+    case "stretch":
+      return { ...base, backgroundSize: "100% 100%" };
+    case "center":
+      return { ...base, backgroundSize: "auto" };
+    case "tile":
+      return {
+        ...base,
+        backgroundRepeat: "repeat",
+        backgroundPosition: "left top",
+        backgroundSize: "auto",
+      };
+    case "fill":
+    default:
+      return { ...base, backgroundSize: "cover" };
+  }
+}
+
 export function ChatView() {
   const { t } = useI18n();
   const active = useActiveConversation();
+  const chatWallpaper = useStore((s) => s.chatWallpaper);
+  const chatWallpaperFit = useStore((s) => s.chatWallpaperFit);
   const messages = useStore((s) => s.messages);
   const streaming = useStore((s) => s.streaming);
   const providers = useStore((s) => s.providers);
@@ -654,6 +688,7 @@ export function ChatView() {
         onTouchEnd={() => dispatchFollow({ type: "touch.end" })}
         onTouchCancel={() => dispatchFollow({ type: "touch.end" })}
         className="relative flex-1 overflow-y-auto [overflow-anchor:none]"
+        style={chatWallpaperStyle(chatWallpaper, chatWallpaperFit)}
       >
         <div
           ref={contentRef}
@@ -1605,6 +1640,7 @@ function toolCategory(name: string): ToolCategory {
     case "web_search":
     case "browser_search":
     case "workspace_search":
+    case "workspace_glob":
     case "workspace_list_files":
     case "host_list_files":
     case "browser_tabs":
@@ -1618,6 +1654,9 @@ function toolCategory(name: string): ToolCategory {
     case "host_write_file":
     case "host_edit_file":
     case "host_apply_patch":
+    case "workspace_edit_file":
+    case "workspace_write_file":
+    case "patch":
       return "edit";
     case "memory_save":
     case "memory_search":
@@ -1798,6 +1837,22 @@ function ToolRow({
         {step.denied && (
           <span className="shrink-0 rounded-full border border-[var(--danger)]/50 px-1.5 py-0.5 text-[9.5px] text-[var(--danger)]">
             {t("steps.denied")}
+          </span>
+        )}
+        {!step.denied &&
+          (step.status === "error" || step.status === "failed") && (
+            <span className="shrink-0 rounded-full border border-[var(--danger)]/50 px-1.5 py-0.5 text-[9.5px] text-[var(--danger)]">
+              {t("steps.error")}
+            </span>
+          )}
+        {!step.denied && step.status === "aborted" && (
+          <span className="shrink-0 rounded-full border border-[var(--warning,#d97706)]/50 px-1.5 py-0.5 text-[9.5px] text-[var(--warning,#d97706)]">
+            {t("steps.aborted")}
+          </span>
+        )}
+        {!step.denied && step.status === "running" && (
+          <span className="shrink-0 rounded-full border border-[var(--border)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-muted)]">
+            {t("steps.running")}
           </span>
         )}
         {step.diff && (

@@ -10,7 +10,6 @@
   "nav.delete": "Удалить",
   "nav.rename": "Переименовать",
   "nav.untitled": "Без названия",
-
   "chat.emptyTitle": "Начните разговор",
   "chat.emptyHint": "Создайте новый чат, выберите провайдера и модель, затем напишите сообщение.",
   "chat.emptyReply": "(ответ без текста)",
@@ -39,7 +38,6 @@
   "chat.error": "Что-то пошло не так",
   "chat.noProviders": "Провайдеры не настроены",
   "chat.addProviderHint": "Добавьте провайдера в настройках, чтобы начать.",
-
   "settings.title": "Настройки",
   "settings.general": "Общие",
   "settings.providers": "Провайдеры",
@@ -93,7 +91,6 @@
   "settings.developer": "Разработчик",
   "settings.alpha": "Бета-сборка",
   "settings.aiAssist": "Сделано при участии DeepSeek-V4.1-Flash",
-
   "providers.add": "Добавить провайдера",
   "providers.edit": "Изменить провайдера",
   "providers.empty": "Провайдеры не настроены",
@@ -133,7 +130,6 @@
   "providers.vertexConfigured": "Сервисный аккаунт",
   "providers.vertexNoAccount": "Не настроен",
   "providers.vertexInvalid": "Выберите JSON-ключ сервисного аккаунта (тип \"service_account\").",
-
   "nav.chats": "Чаты",
   "nav.images": "Картинки",
   "nav.video": "Видео",
@@ -808,5 +804,22 @@
   "steps.and": "и",
   "steps.durationSeconds": "{n} с",
   "steps.durationMinutes": "{m} мин {s} с",
-  "chat.jumpToLatest": "К последнему сообщению"
+  "chat.jumpToLatest": "К последнему сообщению",
+  "steps.error": "ошибка",
+  "steps.aborted": "остановлено",
+  "steps.running": "выполняется",
+  "steps.tool.workspace_glob": "Поиск файлов проекта",
+  "steps.tool.workspace_edit_file": "Правка файла проекта",
+  "steps.tool.workspace_write_file": "Запись файла проекта",
+  "steps.tool.patch": "Пакетная правка файлов",
+  "settings.chatWallpaper": "Фон чата",
+  "settings.chatWallpaperHint": "Выберите обои для области чата и способ их размещения, как в персонализации Windows.",
+  "settings.chooseWallpaper": "Выбрать изображение",
+  "settings.wallpaperError": "Не удалось сохранить изображение: оно слишком большое для локального хранилища.",
+  "settings.wallpaperFit": "Размещение",
+  "settings.wallpaperFit.fill": "Заполнение",
+  "settings.wallpaperFit.fit": "По размеру",
+  "settings.wallpaperFit.stretch": "Растянуть",
+  "settings.wallpaperFit.center": "По центру",
+  "settings.wallpaperFit.tile": "Замостить"
 }

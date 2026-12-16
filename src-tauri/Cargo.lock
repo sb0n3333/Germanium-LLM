@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "germanium"
-version = "0.2.4-1"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "calamine",
@@ -1614,6 +1614,7 @@ dependencies = [
  "pdf-extract",
  "portable-pty",
  "quick-xml 0.37.5",
+ "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "scraper",

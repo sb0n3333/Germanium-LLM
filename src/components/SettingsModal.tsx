@@ -51,6 +51,7 @@ import {
   type StylePack,
   type Theme,
   type ThemeColors,
+  type WallpaperFit,
 } from "../store";
 import { VendorLogo } from "./VendorLogo";
 import { ModelEditModal } from "./ModelEditModal";
@@ -149,9 +150,44 @@ async function readAvatarFile(file: File): Promise<string> {
   return canvas.toDataURL("image/png");
 }
 
+async function readWallpaperFile(file: File): Promise<string> {
+  const url = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("could not read the image"));
+    reader.readAsDataURL(file);
+  });
+  if (file.type === "image/gif") return url;
+
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+
+  const maxSide = 2560;
+  const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+  const width = Math.max(1, Math.round(img.width * scale));
+  const height = Math.max(1, Math.round(img.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return url;
+  ctx.drawImage(img, 0, 0, width, height);
+  const jpeg = canvas.toDataURL("image/jpeg", 0.88);
+  return jpeg.length < url.length ? jpeg : url;
+}
+
+const WALLPAPER_FITS: WallpaperFit[] = ["fill", "fit", "stretch", "center", "tile"];
+
 function GeneralTab() {
   const { t, setting, setLocale } = useI18n();
   const theme = useStore((s) => s.theme);
+  const chatWallpaper = useStore((s) => s.chatWallpaper);
+  const chatWallpaperFit = useStore((s) => s.chatWallpaperFit);
+  const setChatWallpaper = useStore((s) => s.setChatWallpaper);
+  const setChatWallpaperFit = useStore((s) => s.setChatWallpaperFit);
+  const wallpaperRef = useRef<HTMLInputElement>(null);
+  const [wallpaperError, setWallpaperError] = useState<string | null>(null);
   const setTheme = useStore((s) => s.setTheme);
   const stylePack = useStore((s) => s.stylePack);
   const setStylePack = useStore((s) => s.setStylePack);
@@ -288,6 +324,62 @@ function GeneralTab() {
               {item.label}
             </button>
           ))}
+        </div>
+      </Field>
+
+      <Field label={t("settings.chatWallpaper")} hint={t("settings.chatWallpaperHint")}>
+        <div className="space-y-2">
+          <input
+            ref={wallpaperRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              setWallpaperError(null);
+              try {
+                const data = await readWallpaperFile(file);
+                setChatWallpaper(data);
+              } catch {
+                setWallpaperError(t("settings.wallpaperError"));
+              }
+            }}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" onClick={() => wallpaperRef.current?.click()}>
+              {t("settings.chooseWallpaper")}
+            </Button>
+            {chatWallpaper && (
+              <Button size="sm" onClick={() => setChatWallpaper(null)}>
+                {t("common.remove")}
+              </Button>
+            )}
+            {chatWallpaper && (
+              <div
+                className="h-9 w-16 shrink-0 rounded-md border border-[var(--border)] bg-cover bg-center"
+                style={{ backgroundImage: `url("${chatWallpaper}")` }}
+              />
+            )}
+          </div>
+          {chatWallpaper && (
+            <Field label={t("settings.wallpaperFit")}>
+              <Select
+                value={chatWallpaperFit}
+                onChange={(e) => setChatWallpaperFit(e.target.value as WallpaperFit)}
+              >
+                {WALLPAPER_FITS.map((fit) => (
+                  <option key={fit} value={fit}>
+                    {t(`settings.wallpaperFit.${fit}`)}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
+          {wallpaperError && (
+            <p className="text-[11.5px] text-[var(--danger)]">{wallpaperError}</p>
+          )}
         </div>
       </Field>
 

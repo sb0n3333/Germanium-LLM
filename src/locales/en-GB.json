@@ -10,7 +10,6 @@
   "nav.delete": "Delete",
   "nav.rename": "Rename",
   "nav.untitled": "Untitled",
-
   "chat.emptyTitle": "Start a conversation",
   "chat.emptyHint": "Create a new chat, pick a provider and a model, then say hello.",
   "chat.emptyReply": "(no text reply)",
@@ -39,7 +38,6 @@
   "chat.error": "Something went wrong",
   "chat.noProviders": "No providers yet",
   "chat.addProviderHint": "Add a provider in Settings to get started.",
-
   "settings.title": "Settings",
   "settings.general": "General",
   "settings.providers": "Providers",
@@ -93,7 +91,6 @@
   "settings.developer": "Developer",
   "settings.alpha": "Beta build",
   "settings.aiAssist": "Built with assistance from DeepSeek-V4.1-Flash",
-
   "providers.add": "Add provider",
   "providers.edit": "Edit provider",
   "providers.empty": "No providers configured",
@@ -133,7 +130,6 @@
   "providers.vertexConfigured": "Service account",
   "providers.vertexNoAccount": "Not configured",
   "providers.vertexInvalid": "Please choose a service account JSON key (type \"service_account\").",
-
   "nav.chats": "Chats",
   "nav.images": "Images",
   "nav.video": "Video",
@@ -808,5 +804,22 @@
   "steps.and": "and",
   "steps.durationSeconds": "{n} s",
   "steps.durationMinutes": "{m} min {s} s",
-  "chat.jumpToLatest": "Jump to latest"
+  "chat.jumpToLatest": "Jump to latest",
+  "steps.error": "error",
+  "steps.aborted": "stopped",
+  "steps.running": "running",
+  "steps.tool.workspace_glob": "Find project files",
+  "steps.tool.workspace_edit_file": "Edit project file",
+  "steps.tool.workspace_write_file": "Write project file",
+  "steps.tool.patch": "Patch project files",
+  "settings.chatWallpaper": "Chat background",
+  "settings.chatWallpaperHint": "Choose a wallpaper for the chat area and how it is positioned, like Windows personalisation.",
+  "settings.chooseWallpaper": "Choose image",
+  "settings.wallpaperError": "Could not save this image: it is too large for local storage.",
+  "settings.wallpaperFit": "Fit",
+  "settings.wallpaperFit.fill": "Fill",
+  "settings.wallpaperFit.fit": "Fit",
+  "settings.wallpaperFit.stretch": "Stretch",
+  "settings.wallpaperFit.center": "Center",
+  "settings.wallpaperFit.tile": "Tile"
 }

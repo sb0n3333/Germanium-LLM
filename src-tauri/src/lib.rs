@@ -27,6 +27,7 @@ mod sse;
 mod state;
 mod tasks;
 mod terminal;
+mod tool_output;
 mod tools;
 mod tray;
 mod vertex;

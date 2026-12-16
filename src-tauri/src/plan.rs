@@ -12,6 +12,9 @@ pub struct PlanItem {
     pub text: String,
     #[serde(default)]
     pub done: bool,
+    /// Optional task state: pending, in_progress, completed or cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 fn key(conversation_id: &str) -> String {
@@ -40,10 +43,18 @@ pub fn save(
             if text.is_empty() {
                 return None;
             }
-            Some(PlanItem {
-                text,
-                done: item.done,
-            })
+            let status = item
+                .status
+                .as_deref()
+                .map(|value| value.trim().to_lowercase())
+                .filter(|value| {
+                    matches!(
+                        value.as_str(),
+                        "pending" | "in_progress" | "completed" | "cancelled"
+                    )
+                });
+            let done = item.done || status.as_deref() == Some("completed");
+            Some(PlanItem { text, done, status })
         })
         .take(MAX_ITEMS)
         .collect();
@@ -92,6 +103,7 @@ mod tests {
         PlanItem {
             text: text.to_string(),
             done: false,
+            status: None,
         }
     }
 

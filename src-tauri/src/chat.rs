@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
 
+use crate::checkpoints;
 use crate::db::{self, Attachment, DiffStat, Message, MessageStep};
 use crate::documents;
 use crate::gui;
@@ -21,6 +22,7 @@ use crate::mcp::{self, McpClient, McpToolInfo};
 use crate::memory;
 use crate::patch;
 use crate::plan;
+use crate::tool_output;
 use crate::tools;
 use crate::sandbox::{self, SandboxSettings};
 use crate::search;
@@ -211,6 +213,35 @@ fn take_finished_background(conversation_id: &str) -> Vec<(String, String, Strin
         ));
     }
     taken
+}
+
+/// Wait for a background job up to `timeout_ms`. Marks a completed job as
+/// consumed so it is not injected into the conversation a second time.
+async fn wait_background(id: &str, timeout_ms: u64) -> Option<(String, String)> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let snapshot = background_jobs().lock().ok().and_then(|map| {
+            map.get(id)
+                .map(|job| (job.status.clone(), job.output.clone()))
+        });
+        match snapshot {
+            None => return None,
+            Some((status, output)) if status != "running" => {
+                if let Ok(mut map) = background_jobs().lock() {
+                    if let Some(job) = map.get_mut(id) {
+                        job.consumed = true;
+                    }
+                }
+                return Some((status, output));
+            }
+            Some(_) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
 }
 
 /// Default cap on agent iterations per request. Overridable via the
@@ -985,6 +1016,7 @@ fn subagent_tool_names(
             "workspace_list_files",
             "workspace_search",
             "workspace_read_file",
+            "workspace_glob",
         ]);
     }
     if host {
@@ -1058,8 +1090,9 @@ fn capabilities_section(
         Some(config) => text.push_str(&format!(
             "- Linux workspace: AVAILABLE through the `run_shell` tool. Commands run in WSL distribution \
              `{}` inside `{}` (WSL path `{}`). Use it to read and write files, run code and tests. Output \
-             is truncated. Pass `background: true` for long commands and collect the result with \
-             `background_status`.\n",
+             is truncated and the full output is saved to a file. Use `background: true` or a \
+             `timeout` in milliseconds for long commands; you are notified automatically when a \
+             background command finishes, so do not poll.\n",
             config.distro,
             config.workspace,
             sandbox::to_wsl_path(&config.workspace)
@@ -1080,8 +1113,9 @@ fn capabilities_section(
             text.push_str(
                 "- Windows host commands: AVAILABLE through `host_run`. It executes PowerShell on the \
                  Windows host. Use it for code, builds and tests that need the real host instead of WSL. \
-                 Commands run inside an allow-listed folder. Pass `background: true` for anything that may \
-                 take more than about ten seconds, then collect the result with `background_status`.\n",
+                 Commands run inside an allow-listed folder. Use `background: true` or a `timeout` in \
+                 milliseconds for long commands; you are notified automatically when a background command \
+                 finishes, so do not poll.\n",
             );
         }
         None => text.push_str(
@@ -1102,10 +1136,12 @@ fn capabilities_section(
 
     match workspace_root {
         Some(root) => text.push_str(&format!(
-            "- Project workspace: AVAILABLE at `{root}`. Use `workspace_list_files`, `workspace_search` \
-             and `workspace_read_file` to navigate it, and `host_apply_patch` to edit one or more files \
-             with a unified diff. Pass `dry_run: true` first for a preview; the patch is atomic and rolls \
-             back if any hunk fails.\n\
+            "- Project workspace: AVAILABLE at `{root}`. Use `workspace_list_files`, `workspace_read_file` \
+             (paged, numbered lines), `workspace_search` (regex or literal, include filters) and \
+             `workspace_glob` to navigate it. Edit with `workspace_edit_file` (exact fragment replacement) \
+             or `workspace_write_file`; use `host_apply_patch` (unified diff) or `patch` (`*** Begin Patch`) \
+             for multi-file changes. Patches are atomic and roll back if any hunk fails; checkpoints are \
+             created before every write.\n\
              - Plan and verification: AVAILABLE through `plan_update` (replace the per-chat checklist so \
              the user sees progress on multi-step work) and `verify_run` (run the configured test or lint \
              command in the project root). A successful patch triggers verification automatically; fix \
@@ -1555,7 +1591,7 @@ fn tool_definitions(job: &StreamJob) -> Value {
             "type": "function",
             "function": {
                 "name": "run_shell",
-                "description": "Run a shell command inside the configured Linux workspace (WSL/Ubuntu). Use it to inspect and modify files, run builds, tests and scripts. The working directory defaults to the workspace root. Set background when the command is expected to run for more than about ten seconds; the call then returns an id immediately and you collect the output with background_status.",
+                "description": "Run a shell command inside the configured Linux workspace (WSL/Ubuntu). Use it to inspect and modify files, run builds, tests and scripts. The working directory defaults to the workspace root. Output is truncated; the full output is saved to a file. Set background for long-running commands; the call returns an id immediately and you are notified automatically when it finishes. With timeout (milliseconds), a command still running when the timeout expires moves to the background instead of being killed. Do not poll background jobs.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1566,6 +1602,10 @@ fn tool_definitions(job: &StreamJob) -> Value {
                         "background": {
                             "type": "boolean",
                             "description": "Run detached and return an id instead of waiting"
+                        },
+                        "timeout": {
+                            "type": "integer",
+                            "description": "Optional timeout in milliseconds. When it expires, a foreground command moves to the background."
                         },
                         "workdir": {
                             "type": "string",
@@ -1600,13 +1640,21 @@ fn tool_definitions(job: &StreamJob) -> Value {
             "type": "function",
             "function": {
                 "name": "host_read_file",
-                "description": "Read a text file from the Windows host inside the allow-listed folders.",
+                "description": "Read a text file from the Windows host inside the allow-listed folders. Each line is prefixed with its 1-based line number as `<line>: <content>`. Use offset and limit to read large files in sections (default page is 2000 lines).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
                             "description": "Absolute path, or a relative path inside the first allowed folder"
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "The line to start reading from (1-based)"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "The maximum number of lines to read (defaults to and capped at 2000)"
                         }
                     },
                     "required": ["path"]
@@ -1671,7 +1719,7 @@ fn tool_definitions(job: &StreamJob) -> Value {
             "type": "function",
             "function": {
                 "name": "host_run",
-                "description": "Run a PowerShell command on the Windows host inside an allow-listed folder. Use it to build, test or run code that requires the real Windows environment. Output is truncated. Set background when the command is expected to run for more than about ten seconds; the call then returns an id immediately and you collect the output with background_status.",
+                "description": "Run a PowerShell command on the Windows host inside an allow-listed folder. Use it to build, test or run code that requires the real Windows environment. Output is truncated; the full output is saved to a file. Set background for long-running commands; the call returns an id immediately and you are notified automatically when it finishes. With timeout (milliseconds), a command still running when the timeout expires moves to the background instead of being killed. Do not poll background jobs.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1682,6 +1730,10 @@ fn tool_definitions(job: &StreamJob) -> Value {
                         "background": {
                             "type": "boolean",
                             "description": "Run detached and return an id instead of waiting"
+                        },
+                        "timeout": {
+                            "type": "integer",
+                            "description": "Optional timeout in milliseconds. When it expires, a foreground command moves to the background."
                         },
                         "workdir": {
                             "type": "string",
@@ -1822,12 +1874,17 @@ fn tool_definitions(job: &StreamJob) -> Value {
             "type": "function",
             "function": {
                 "name": "workspace_search",
-                "description": "Search the project workspace by file name and optionally by file contents. Returns paths, optional line numbers and previews.",
+                "description": "Search file contents in the project workspace using regular expression syntax or literal text matching (literal: true). Returns matching paths, line numbers and previews. Narrow with path/include. Results are capped by limit.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Text to search for" },
-                        "content": { "type": "boolean", "description": "Also search inside file contents (default true)" }
+                        "query": { "type": "string", "description": "Regular expression or literal text to match" },
+                        "content": { "type": "boolean", "description": "Search inside file contents (default true). Set false to match file names only." },
+                        "path": { "type": "string", "description": "Optional subdirectory or file to search inside the project" },
+                        "include": { "type": "string", "description": "Glob pattern to filter files, for example \"*.rs\" or \"*.{ts,tsx}\"" },
+                        "literal": { "type": "boolean", "description": "Treat query as exact text instead of a regular expression (default false)" },
+                        "caseSensitive": { "type": "boolean", "description": "Use case-sensitive matching (default true)" },
+                        "limit": { "type": "integer", "description": "Maximum number of matching lines to return (default 80, max 1000)" }
                     },
                     "required": ["query"]
                 }
@@ -1837,13 +1894,64 @@ fn tool_definitions(job: &StreamJob) -> Value {
             "type": "function",
             "function": {
                 "name": "workspace_read_file",
-                "description": "Read a text file inside the project workspace.",
+                "description": "Read a file or directory inside the project workspace. Each text line is prefixed by its 1-based line number as `<line>: <content>`. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections; a page is at most 2000 lines. Prefer one larger read over many small slices.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "Relative or absolute path inside the project" }
+                        "path": { "type": "string", "description": "Relative or absolute path inside the project" },
+                        "offset": { "type": "integer", "description": "The line or directory entry to start reading from (1-based)" },
+                        "limit": { "type": "integer", "description": "The maximum number of lines or directory entries to read (defaults to and capped at 2000)" }
                     },
                     "required": ["path"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_glob",
+                "description": "Search file paths in the project workspace using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\"). Returns matching paths relative to the project.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Glob pattern to match files against" },
+                        "path": { "type": "string", "description": "Directory to search, defaults to the project root" },
+                        "hidden": { "type": "boolean", "description": "Include hidden files and directories (default false)" },
+                        "limit": { "type": "integer", "description": "Maximum number of matching files to return (default 100)" }
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_edit_file",
+                "description": "Replace an exact text fragment inside an existing text file in the project workspace. Prefer this over rewriting the whole file. old_string must occur once unless replace_all is true. Whitespace and typographic quote differences are tolerated when an exact match is not found.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative or absolute path inside the project" },
+                        "old_string": { "type": "string", "description": "Exact text to replace, including indentation" },
+                        "new_string": { "type": "string", "description": "Replacement text (must differ from old_string)" },
+                        "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false)" }
+                    },
+                    "required": ["path", "old_string", "new_string"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_write_file",
+                "description": "Create or overwrite a text file inside the project workspace. Parent directories are created when missing. Prefer workspace_edit_file for small changes to existing files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative or absolute path inside the project" },
+                        "content": { "type": "string", "description": "Text to write" }
+                    },
+                    "required": ["path", "content"]
                 }
             }
         }));
@@ -1865,8 +1973,22 @@ fn tool_definitions(job: &StreamJob) -> Value {
         definitions.push(json!({
             "type": "function",
             "function": {
+                "name": "patch",
+                "description": "Apply multi-file edits inside `*** Begin Patch` ... `*** End Patch`. Start each operation with `*** Add File: <path>` (every content line prefixed with `+`), `*** Delete File: <path>`, or `*** Update File: <path>` (optional `*** Move to: <path>`, then `@@ [context]` hunks with space/`-`/`+` line prefixes). Atomic: if anything fails, no file is written.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "patchText": { "type": "string", "description": "The full patch text describing add, update, and delete operations" }
+                    },
+                    "required": ["patchText"]
+                }
+            }
+        }));
+        definitions.push(json!({
+            "type": "function",
+            "function": {
                 "name": "plan_update",
-                "description": "Replace the current task plan for this chat. Use it to show progress on multi-step work.",
+                "description": "Replace the current task plan for this chat. Use it to show progress on multi-step work. Each item has a text and a status: pending, in_progress, completed or cancelled (done is also accepted for compatibility).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1876,7 +1998,12 @@ fn tool_definitions(job: &StreamJob) -> Value {
                                 "type": "object",
                                 "properties": {
                                     "text": { "type": "string" },
-                                    "done": { "type": "boolean" }
+                                    "done": { "type": "boolean" },
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["pending", "in_progress", "completed", "cancelled"],
+                                        "description": "Current status of the task"
+                                    }
                                 },
                                 "required": ["text"]
                             }
@@ -2018,6 +2145,23 @@ fn tool_definitions(job: &StreamJob) -> Value {
         }));
     }
 
+    // Model tool policy (after opencode): GPT-5+ edits with the patch tool,
+    // other models edit with edit/write. Keep the surface small either way.
+    let model_lower = job.model.to_lowercase();
+    let uses_patch = model_lower.contains("gpt-")
+        && !model_lower.contains("oss")
+        && !model_lower.contains("gpt-4");
+    let hidden: &[&str] = if uses_patch {
+        &["workspace_edit_file", "workspace_write_file"]
+    } else {
+        &["patch"]
+    };
+    definitions.retain(|definition| {
+        !definition["function"]["name"]
+            .as_str()
+            .is_some_and(|name| hidden.contains(&name))
+    });
+
     Value::Array(definitions)
 }
 
@@ -2060,6 +2204,30 @@ fn build_diff(old: &str, new: &str) -> DiffStat {
         removed,
         lines,
     }
+}
+
+/// Tools that mutate files, run commands or touch the GUI/network. MCP tools
+/// are always treated as dangerous because a server can do anything.
+fn tool_is_dangerous(name: &str) -> bool {
+    matches!(
+        name,
+        "run_shell"
+            | "host_write_file"
+            | "host_edit_file"
+            | "host_run"
+            | "host_apply_patch"
+            | "workspace_edit_file"
+            | "workspace_write_file"
+            | "patch"
+            | "verify_run"
+            | "memory_delete"
+            | "gui_focus_window"
+            | "gui_window"
+            | "gui_screenshot"
+            | "gui_mouse"
+            | "gui_type"
+            | "gui_key"
+    ) || name.starts_with("mcp__")
 }
 
 /// Keep the live step previews small enough for the database and events.
@@ -2144,6 +2312,73 @@ fn truncate_tool_output(text: String, chars: usize) -> String {
 
 fn clamp_tool_output(text: String, context_tokens: Option<i64>) -> String {
     truncate_tool_output(text, tool_output_limit(context_tokens))
+}
+
+/// Validate a tool call against the JSON schema advertised to the model.
+/// Missing required fields and wrong primitive types become a model-facing
+/// error instead of silently executing with an empty string.
+fn validate_tool_arguments(definitions: &Value, name: &str, args: &Value) -> Result<(), String> {
+    let Some(definition) = definitions.as_array().and_then(|list| {
+        list.iter()
+            .find(|item| item["function"]["name"].as_str() == Some(name))
+    }) else {
+        return Ok(());
+    };
+    let schema = &definition["function"]["parameters"];
+    let Some(object) = args.as_object() else {
+        return Err(format!(
+            "Invalid arguments for tool \"{name}\": expected a JSON object.\n\nArguments provided:\n{}\n\nUpdate the arguments and call the tool again.",
+            serde_json::to_string_pretty(args).unwrap_or_default()
+        ));
+    };
+    let mut issues: Vec<String> = Vec::new();
+    if let Some(required) = schema["required"].as_array() {
+        for key in required.iter().filter_map(|value| value.as_str()) {
+            match object.get(key) {
+                None | Some(Value::Null) => issues.push(format!("- {key}: required field is missing")),
+                _ => {}
+            }
+        }
+    }
+    if let Some(properties) = schema["properties"].as_object() {
+        for (key, value) in object {
+            let Some(spec) = properties.get(key) else {
+                continue;
+            };
+            let expected = spec["type"].as_str();
+            let actual_ok = match expected {
+                Some("string") => value.is_string(),
+                Some("integer") => value.is_i64() || value.is_u64() || value.is_f64(),
+                Some("number") => value.is_number(),
+                Some("boolean") => value.is_boolean(),
+                Some("array") => value.is_array(),
+                Some("object") => value.is_object(),
+                _ => true,
+            };
+            if !actual_ok && !value.is_null() {
+                issues.push(format!(
+                    "- {key}: expected {}, got {}",
+                    expected.unwrap_or("unknown"),
+                    match value {
+                        Value::Null => "null",
+                        Value::Bool(_) => "boolean",
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        Value::Array(_) => "array",
+                        Value::Object(_) => "object",
+                    }
+                ));
+            }
+        }
+    }
+    if issues.is_empty() {
+        return Ok(());
+    }
+    let shown = issues.iter().take(5).cloned().collect::<Vec<_>>().join("\n");
+    Err(format!(
+        "Invalid arguments for tool \"{name}\":\n{shown}\n\nArguments provided:\n{}\n\nUpdate the arguments and call the tool again.",
+        serde_json::to_string_pretty(args).unwrap_or_default()
+    ))
 }
 
 /// Keep only the newest screenshots: the agent can capture many per session
@@ -2236,10 +2471,11 @@ fn resolve_role_target(state: &AppState, role: &str) -> Result<(db::Provider, St
 /// Read-only tools a subagent may call on its own. Everything that mutates
 /// state, runs commands, drives the GUI or spawns another subagent stays with
 /// the parent, so a subagent can never trigger an approval prompt.
-const SUBAGENT_READ_ONLY_TOOLS: [&str; 14] = [
+const SUBAGENT_READ_ONLY_TOOLS: [&str; 15] = [
     "workspace_list_files",
     "workspace_search",
     "workspace_read_file",
+    "workspace_glob",
     "host_list_files",
     "host_read_file",
     "web_search",
@@ -2897,7 +3133,7 @@ impl StreamJob {
             .ok()
             .and_then(|mut diffs| diffs.remove(call_id));
         if let Ok(mut steps) = self.steps.lock() {
-            steps.push(MessageStep {
+            let packet = MessageStep {
                 kind: "tool".to_string(),
                 name: name.to_string(),
                 args: summary(&arguments),
@@ -2906,7 +3142,17 @@ impl StreamJob {
                 duration_ms: Some(duration_ms),
                 diff: diff.clone(),
                 status: tool_status(name, output, denied),
+            };
+            let running = steps.iter_mut().rev().find(|step| {
+                step.kind == "tool"
+                    && step.status == "running"
+                    && step.name == packet.name
+                    && step.args == packet.args
             });
+            match running {
+                Some(slot) => *slot = packet,
+                None => steps.push(packet),
+            }
         }
         let _ = self.app.emit(
             EVT_TOOL_RESULT,
@@ -2921,6 +3167,62 @@ impl StreamJob {
                 diff,
             },
         );
+    }
+
+    /// Snapshot the file a workspace edit tool is about to modify.
+    fn record_checkpoint(&self, relative: &str, previous: &str) {
+        let Some(base) = self.app.path().app_data_dir().ok() else {
+            return;
+        };
+        let Ok(conn) = self.db.lock() else {
+            return;
+        };
+        let Ok(root) = workspace::engine_root(&conn, &self.conversation_id) else {
+            return;
+        };
+        let absolute = root.join(relative).to_string_lossy().into_owned();
+        let _ = checkpoints::create(
+            &base,
+            &self.conversation_id,
+            "workspace_edit",
+            &[(absolute, relative.to_string(), previous.to_string())],
+        );
+    }
+
+    /// Mark a tool call as running in the timeline before it executes.
+    fn mark_tool_running(&self, name: &str, args: &Value) {
+        let arguments = summary(&args.to_string());
+        if let Ok(mut steps) = self.steps.lock() {
+            steps.push(MessageStep {
+                kind: "tool".to_string(),
+                name: name.to_string(),
+                args: arguments,
+                output: String::new(),
+                denied: false,
+                duration_ms: None,
+                diff: None,
+                status: "running".to_string(),
+            });
+        }
+    }
+
+    /// Settle a tool call that could not finish because the user stopped the run.
+    fn emit_tool_aborted(&self, call_id: &str, name: &str, args: &Value) {
+        self.emit_tool_result(
+            call_id,
+            name,
+            args,
+            "Tool execution interrupted by user.",
+            false,
+            0,
+        );
+        if let Ok(mut steps) = self.steps.lock() {
+            if let Some(last) = steps.last_mut() {
+                if last.kind == "tool" && last.name == name {
+                    last.status = "aborted".to_string();
+                }
+            }
+        }
     }
 
     /// Store a reasoning or intermediate-text segment in execution order so the
@@ -2956,24 +3258,7 @@ impl StreamJob {
     }
 
     async fn approve_tool(&self, call_id: &str, name: &str, arguments: &str) -> (bool, bool) {
-        let dangerous = matches!(
-            name,
-            "run_shell"
-                | "host_write_file"
-                | "host_edit_file"
-                | "host_run"
-                | "host_apply_patch"
-                | "verify_run"
-                | "memory_delete"
-                | "gui_focus_window"
-                | "gui_window"
-                | "gui_screenshot"
-                | "gui_mouse"
-                | "gui_type"
-                | "gui_key"
-        // An MCP server can read files, run commands or touch the network, so
-        // its tools are never safe to run silently in "dangerous only" mode.
-        ) || name.starts_with("mcp__");
+        let dangerous = tool_is_dangerous(name);
         // A previous “always in this chat / project” decision skips the prompt.
         if let Ok(conn) = self.db.lock() {
             if crate::permissions::is_allowed_in(
@@ -3447,6 +3732,10 @@ impl StreamJob {
         if self.cancel.load(Ordering::SeqCst) {
             return "Tool call cancelled.".to_string();
         }
+        let definitions = tool_definitions(self);
+        if let Err(message) = validate_tool_arguments(&definitions, name, args) {
+            return message;
+        }
         let secs = match self.tool_mode {
             tools::ToolExecutionMode::Stepwise => 90,
             tools::ToolExecutionMode::Opencode => 90,
@@ -3461,7 +3750,8 @@ impl StreamJob {
             Ok(output) => output,
             Err(_) => format!("{name} timed out after {secs}s"),
         };
-        clamp_tool_output(output, self.context_tokens)
+        let base = self.app.path().app_data_dir().ok();
+        tool_output::bound(base.as_deref(), output)
     }
 
     async fn execute_tool(&self, call_id: &str, name: &str, args: &Value) -> String {
@@ -3498,7 +3788,11 @@ impl StreamJob {
                 let workdir = args["workdir"].as_str();
                 match self.sandbox.as_ref() {
                     Some(config) => {
-                        if args["background"].as_bool().unwrap_or(false) {
+                        let background = args["background"].as_bool().unwrap_or(false);
+                        let timeout_ms = args["timeout"].as_u64().or_else(|| {
+                            args["timeout"].as_f64().map(|value| value.max(0.0) as u64)
+                        });
+                        if background || timeout_ms.is_some() {
                             let config = config.clone();
                             let command = command.to_string();
                             let workdir = workdir.map(str::to_string);
@@ -3512,8 +3806,21 @@ impl StreamJob {
                                         .await
                                 },
                             );
+                            if background {
+                                return format!(
+                                    "run_shell started in the background as {id}. Continue with other work; you will be notified automatically when it finishes. Do not poll it repeatedly."
+                                );
+                            }
+                            let wait_ms = timeout_ms.unwrap_or(120_000).clamp(100, 3_600_000);
+                            if let Some((status, output)) = wait_background(&id, wait_ms).await {
+                                return if status == "done" {
+                                    output
+                                } else {
+                                    format!("run_shell failed: {output}")
+                                };
+                            }
                             return format!(
-                                "run_shell started in the background as {id}. Continue with other work, then call background_status with wait_seconds to collect the output. The output is also added to the conversation when it finishes."
+                                "run_shell is still running after {wait_ms} ms and moved to the background as {id}. Continue with other work; you will be notified automatically when it finishes. Do not poll it repeatedly."
                             );
                         }
                         match sandbox::run_shell(config, command, workdir).await {
@@ -3722,7 +4029,9 @@ impl StreamJob {
             "host_read_file" => match self.host.as_ref() {
                 Some(cfg) => {
                     let path = args["path"].as_str().unwrap_or("");
-                    host::read_file(cfg, path)
+                    let offset = args["offset"].as_u64().map(|value| value as usize);
+                    let limit = args["limit"].as_u64().map(|value| value as usize);
+                    host::read_file_page(cfg, path, offset, limit)
                         .unwrap_or_else(|e| format!("host_read_file failed: {e}"))
                 }
                 None => "host files are not configured".to_string(),
@@ -3785,7 +4094,11 @@ impl StreamJob {
                 let workdir = args["workdir"].as_str();
                 match self.host.as_ref() {
                     Some(cfg) => {
-                        if args["background"].as_bool().unwrap_or(false) {
+                        let background = args["background"].as_bool().unwrap_or(false);
+                        let timeout_ms = args["timeout"]
+                            .as_u64()
+                            .or_else(|| args["timeout"].as_f64().map(|value| value.max(0.0) as u64));
+                        if background || timeout_ms.is_some() {
                             let cfg = cfg.clone();
                             let command = command.to_string();
                             let workdir = workdir.map(str::to_string);
@@ -3798,8 +4111,21 @@ impl StreamJob {
                                     host::run(&cfg, &command, workdir.as_deref()).await
                                 },
                             );
+                            if background {
+                                return format!(
+                                    "host_run started in the background as {id}. Continue with other work; you will be notified automatically when it finishes. Do not poll it repeatedly."
+                                );
+                            }
+                            let wait_ms = timeout_ms.unwrap_or(120_000).clamp(100, 3_600_000);
+                            if let Some((status, output)) = wait_background(&id, wait_ms).await {
+                                return if status == "done" {
+                                    output
+                                } else {
+                                    format!("host_run failed: {output}")
+                                };
+                            }
                             return format!(
-                                "host_run started in the background as {id}. Continue with other work, then call background_status with wait_seconds to collect the output. The output is also added to the conversation when it finishes."
+                                "host_run is still running after {wait_ms} ms and moved to the background as {id}. Continue with other work; you will be notified automatically when it finishes. Do not poll it repeatedly."
                             );
                         }
                         match host::run(cfg, command, workdir).await {
@@ -4056,29 +4382,47 @@ impl StreamJob {
                 if self.workspace.is_none() {
                     return "no project folder selected".to_string();
                 }
-                let query = args["query"].as_str().unwrap_or("").trim();
+                let query = args["query"].as_str().unwrap_or("").trim().to_string();
                 if query.is_empty() {
                     return "workspace_search: empty query".to_string();
                 }
-                let content = args["content"].as_bool().unwrap_or(true);
+                let options = workspace::SearchOptions {
+                    query,
+                    content: args["content"].as_bool().unwrap_or(true),
+                    path: args["path"].as_str().map(str::to_string),
+                    include: args["include"].as_str().map(str::to_string),
+                    literal: args["literal"].as_bool().unwrap_or(false),
+                    case_sensitive: args["caseSensitive"].as_bool().unwrap_or(true),
+                    limit: args["limit"].as_u64().unwrap_or(80) as usize,
+                };
                 let conn = match self.db.lock() {
                     Ok(conn) => conn,
                     Err(e) => return format!("workspace_search failed: {e}"),
                 };
-                match workspace::search(&conn, Some(&self.conversation_id), query, content, 80) {
-                    Ok(hits) => {
+                match workspace::search_ext(&conn, Some(&self.conversation_id), options) {
+                    Ok((hits, truncated)) => {
                         if hits.is_empty() {
                             return "No matches in the project.".to_string();
                         }
-                        let mut text = String::new();
+                        let mut text = format!("Found {} matches\n", hits.len());
+                        let mut current = String::new();
                         for hit in hits {
-                            match hit.line {
-                                Some(line) => text.push_str(&format!(
-                                    "{}:{} — {}\n",
-                                    hit.relative, line, hit.preview
-                                )),
-                                None => text.push_str(&format!("{} (file name)\n", hit.relative)),
+                            if current != hit.relative {
+                                if !current.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&format!("{}:\n", hit.relative));
+                                current = hit.relative.clone();
                             }
+                            match hit.line {
+                                Some(line) => {
+                                    text.push_str(&format!("  Line {}: {}\n", line, hit.preview))
+                                }
+                                None => text.push_str(&format!("  {}\n", hit.preview)),
+                            }
+                        }
+                        if truncated {
+                            text.push_str("\n(Results are truncated. Consider using a more specific path or pattern.)");
                         }
                         text
                     }
@@ -4090,13 +4434,161 @@ impl StreamJob {
                     return "no project folder selected".to_string();
                 }
                 let path = args["path"].as_str().unwrap_or("");
+                let offset = args["offset"].as_u64().map(|value| value as usize);
+                let limit = args["limit"].as_u64().map(|value| value as usize);
                 let conn = match self.db.lock() {
                     Ok(conn) => conn,
                     Err(e) => return format!("workspace_read_file failed: {e}"),
                 };
-                match workspace::read(&conn, Some(&self.conversation_id), path) {
+                match workspace::read_page(&conn, Some(&self.conversation_id), path, offset, limit) {
                     Ok(text) => text,
                     Err(e) => format!("workspace_read_file failed: {e}"),
+                }
+            }
+            "workspace_glob" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let pattern = args["pattern"].as_str().unwrap_or("");
+                let path = args["path"].as_str();
+                let hidden = args["hidden"].as_bool().unwrap_or(false);
+                let limit = args["limit"].as_u64().map(|value| value as usize);
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("workspace_glob failed: {e}"),
+                };
+                match workspace::glob_files(&conn, Some(&self.conversation_id), pattern, path, hidden, limit) {
+                    Ok(text) => text,
+                    Err(e) => format!("workspace_glob failed: {e}"),
+                }
+            }
+            "workspace_edit_file" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let path = args["path"].as_str().unwrap_or("");
+                let old_string = args["old_string"].as_str().unwrap_or("");
+                let new_string = args["new_string"].as_str().unwrap_or("");
+                let replace_all = args["replace_all"].as_bool().unwrap_or(false);
+                let (output, diff) = {
+                    let conn = match self.db.lock() {
+                        Ok(conn) => conn,
+                        Err(e) => return format!("workspace_edit_file failed: {e}"),
+                    };
+                    match workspace::edit_text(
+                        &conn,
+                        Some(&self.conversation_id),
+                        path,
+                        old_string,
+                        new_string,
+                        replace_all,
+                    ) {
+                        Ok((old, new, relative)) => {
+                            let count = if replace_all { old.matches(old_string).count().max(1) } else { 1 };
+                            (
+                                format!("edited {relative} ({count} replacement{})", if count != 1 { "s" } else { "" }),
+                                Some((old, new, relative)),
+                            )
+                        }
+                        Err(e) => return format!("workspace_edit_file failed: {e}"),
+                    }
+                };
+                if let Some((old, new, relative)) = diff {
+                    self.record_checkpoint(&relative, &old);
+                    self.patch_applied.store(true, Ordering::SeqCst);
+                    crate::lsp::did_change(
+                        &self.lsp,
+                        &self.conversation_id,
+                        &[relative.clone()],
+                    );
+                    self.store_diff(call_id, build_diff(&old, &new));
+                }
+                output
+            }
+            "workspace_write_file" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let path = args["path"].as_str().unwrap_or("");
+                let content = args["content"].as_str().unwrap_or("");
+                let (output, diff) = {
+                    let conn = match self.db.lock() {
+                        Ok(conn) => conn,
+                        Err(e) => return format!("workspace_write_file failed: {e}"),
+                    };
+                    match workspace::write_text(
+                        &conn,
+                        Some(&self.conversation_id),
+                        path,
+                        content,
+                    ) {
+                        Ok((previous, relative)) => {
+                            let existed = previous.is_some();
+                            let action = if existed { "wrote" } else { "created" };
+                            (
+                                format!("{action} {relative} ({} bytes)", content.len()),
+                                Some((previous.unwrap_or_default(), content.to_string(), relative, existed)),
+                            )
+                        }
+                        Err(e) => return format!("workspace_write_file failed: {e}"),
+                    }
+                };
+                if let Some((old, new, relative, existed)) = diff {
+                    if existed {
+                        self.record_checkpoint(&relative, &old);
+                        self.store_diff(call_id, build_diff(&old, &new));
+                    }
+                    self.patch_applied.store(true, Ordering::SeqCst);
+                    crate::lsp::did_change(
+                        &self.lsp,
+                        &self.conversation_id,
+                        &[relative.clone()],
+                    );
+                }
+                output
+            }
+            "patch" => {
+                if self.workspace.is_none() {
+                    return "no project folder selected".to_string();
+                }
+                let patch_text = args["patchText"].as_str().unwrap_or("");
+                if patch_text.trim().is_empty() {
+                    return "patch: empty patchText".to_string();
+                }
+                let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+                let conn = match self.db.lock() {
+                    Ok(conn) => conn,
+                    Err(e) => return format!("patch failed: {e}"),
+                };
+                let checkpoint_base = self.app.path().app_data_dir().ok();
+                match patch::apply_opencode(
+                    &conn,
+                    &self.conversation_id,
+                    patch_text,
+                    dry_run,
+                    checkpoint_base.as_deref(),
+                ) {
+                    Ok(result) => {
+                        let mode = if result.dry_run {
+                            "Dry run: no files were written."
+                        } else {
+                            "Success. Updated the following files:"
+                        };
+                        if !result.dry_run {
+                            self.patch_applied.store(true, Ordering::SeqCst);
+                            crate::lsp::did_change(&self.lsp, &self.conversation_id, &result.changed);
+                        }
+                        if result.changed.is_empty() {
+                            format!("{mode}\n\n{}", result.diff)
+                        } else {
+                            format!(
+                                "{mode}\n{}\n\n{}",
+                                result.changed.join("\n"),
+                                result.diff
+                            )
+                        }
+                    }
+                    Err(e) => format!("patch failed: {e}"),
                 }
             }
             "host_apply_patch" => {
@@ -4155,9 +4647,13 @@ impl StreamJob {
                                 if text.is_empty() {
                                     return None;
                                 }
+                                let status = item["status"].as_str().map(str::to_string);
+                                let done = item["done"].as_bool().unwrap_or(false)
+                                    || status.as_deref() == Some("completed");
                                 Some(plan::PlanItem {
                                     text: text.to_string(),
-                                    done: item["done"].as_bool().unwrap_or(false),
+                                    done,
+                                    status,
                                 })
                             })
                             .collect()
@@ -6018,6 +6514,53 @@ async fn run(job: StreamJob) {
     }
 }
 
+fn settle_orphaned_tool_calls(messages: &mut Vec<Value>) -> usize {
+    let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for message in messages.iter() {
+        if message["role"].as_str() == Some("tool") {
+            if let Some(id) = message["tool_call_id"].as_str() {
+                answered.insert(id.to_string());
+            }
+        }
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for message in messages.iter() {
+        if message["role"].as_str() != Some("assistant") {
+            continue;
+        }
+        if let Some(calls) = message["tool_calls"].as_array() {
+            for call in calls {
+                if let Some(id) = call["id"].as_str() {
+                    if !answered.contains(id) {
+                        missing.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for id in &missing {
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": id,
+            "content": "Tool execution interrupted: no result was recorded before the run stopped."
+        }));
+    }
+    missing.len()
+}
+
+fn is_retryable_provider_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("429")
+        || lower.contains(" 500")
+        || lower.contains(" 502")
+        || lower.contains(" 503")
+        || lower.contains(" 504")
+        || lower.contains("timed out")
+        || lower.contains("error sending request")
+        || lower.contains("connection")
+        || lower.contains("unexpected eof")
+}
+
 async fn run_opencode(job: &StreamJob) -> Result<(), String> {
     let url = format!(
         "{}/chat/completions",
@@ -6039,6 +6582,17 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             (job.messages.clone(), false)
         }
     };
+    // A checkpoint written before a crash may end with assistant tool_calls
+    // that never received a result. Settle them so the next request is valid.
+    let orphaned = settle_orphaned_tool_calls(&mut messages);
+    if orphaned > 0 {
+        if let Ok(conn) = job.db.lock() {
+            if let Ok(raw) = serde_json::to_string(&messages) {
+                let _ = db::set_setting(&conn, &checkpoint, &raw);
+                let _ = db::set_setting(&conn, &resume_key, &raw);
+            }
+        }
+    }
     // After a restart the request id is new but the persisted transcript exists.
     // Append the freshly submitted user message so the model sees the new turn.
     if resumed {
@@ -6108,7 +6662,23 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             let mut finished = false;
             let mut saw_reasoning = false;
 
-            let (mut response, accepted) = send_openai_chat(job, &url, &body).await?;
+            let mut transport_retries = 0u32;
+            let (mut response, accepted) = loop {
+                match send_openai_chat(job, &url, &body).await {
+                    Ok(value) => break value,
+                    Err(error) => {
+                        if transport_retries < 2
+                            && !job.cancel.load(Ordering::SeqCst)
+                            && is_retryable_provider_error(&error)
+                        {
+                            transport_retries += 1;
+                            tokio::time::sleep(Duration::from_millis(500 * transport_retries as u64)).await;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            };
             sent = accepted;
             let mut status = response.status();
             // Some servers advertise video and still reject the `video_url` part;
@@ -6130,6 +6700,14 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             }
             if !status.is_success() {
                 let text = response.text().await.unwrap_or_default();
+                if transport_retries < 2
+                    && !job.cancel.load(Ordering::SeqCst)
+                    && (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                {
+                    transport_retries += 1;
+                    tokio::time::sleep(Duration::from_millis(500 * transport_retries as u64)).await;
+                    continue 'attempt;
+                }
                 return Err(provider_error(status, &text));
             }
 
@@ -6301,36 +6879,126 @@ async fn run_opencode(job: &StreamJob) -> Result<(), String> {
             })).collect::<Vec<_>>()
         }));
 
-        let mut results = Vec::new();
-        for (id, name, args) in &ordered {
+        // Persist the assistant tool_calls before running anything so a crash
+        // leaves a resumable transcript; orphaned calls are settled on load.
+        if let Ok(conn) = job.db.lock() {
+            if let Ok(raw) = serde_json::to_string(&messages) {
+                let _ = db::set_setting(&conn, &checkpoint, &raw);
+                let _ = db::set_setting(&conn, &resume_key, &raw);
+            }
+        }
+
+        let mut results: Vec<Value> = Vec::new();
+        let can_parallel = job.confirm_mode != "always"
+            && !ordered.iter().any(|(_, name, _)| tool_is_dangerous(name));
+        if can_parallel {
+            let futures = ordered.iter().map(|(id, name, args)| {
+                let arguments: Value =
+                    serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                async move {
+                    job.mark_tool_running(name, &arguments);
+                    let started = Instant::now();
+                    let (allowed, background) = job.approve_tool(id, name, args).await;
+                    let mut arguments = arguments;
+                    if allowed && background {
+                        StreamJob::apply_background(name, &mut arguments);
+                    }
+                    let interrupted = job.cancel.load(Ordering::SeqCst);
+                    let output = if interrupted {
+                        "Tool execution interrupted by user.".to_string()
+                    } else if allowed {
+                        job.run_tool(id, name, &arguments).await
+                    } else {
+                        "Tool call denied by user.".to_string()
+                    };
+                    let duration_ms = started.elapsed().as_millis() as i64;
+                    job.emit_tool_result(id, name, &arguments, &output, !allowed, duration_ms);
+                    if interrupted {
+                        if let Ok(mut steps) = job.steps.lock() {
+                            if let Some(last) = steps.last_mut() {
+                                if last.kind == "tool" && last.name == *name {
+                                    last.status = "aborted".to_string();
+                                }
+                            }
+                        }
+                    }
+                    let mut message = json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": output
+                    });
+                    let _ = &mut message;
+                    (message, interrupted)
+                }
+            });
+            for (message, _) in futures_util::future::join_all(futures).await {
+                results.push(message);
+            }
             if job.cancel.load(Ordering::SeqCst) {
                 cancelled = true;
-                break;
             }
-            let arguments: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
-            let started = Instant::now();
-            let (allowed, background) = job.approve_tool(id, name, args).await;
-            let mut arguments = arguments;
-            if allowed && background {
-                StreamJob::apply_background(name, &mut arguments);
+        } else {
+            let mut index = 0usize;
+            while index < ordered.len() {
+                let (id, name, args) = &ordered[index];
+                let arguments: Value =
+                    serde_json::from_str(args).unwrap_or_else(|_| json!({}));
+                if job.cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    job.emit_tool_aborted(id, name, &arguments);
+                    results.push(json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": "Tool execution interrupted by user."
+                    }));
+                    index += 1;
+                    continue;
+                }
+                job.mark_tool_running(name, &arguments);
+                let started = Instant::now();
+                let (allowed, background) = job.approve_tool(id, name, args).await;
+                let mut arguments = arguments;
+                if allowed && background {
+                    StreamJob::apply_background(name, &mut arguments);
+                }
+                let interrupted = job.cancel.load(Ordering::SeqCst);
+                let output = if interrupted {
+                    "Tool execution interrupted by user.".to_string()
+                } else if allowed {
+                    job.run_tool(id, name, &arguments).await
+                } else {
+                    "Tool call denied by user.".to_string()
+                };
+                let duration_ms = started.elapsed().as_millis() as i64;
+                job.emit_tool_result(id, name, &arguments, &output, !allowed, duration_ms);
+                if interrupted {
+                    cancelled = true;
+                    if let Ok(mut steps) = job.steps.lock() {
+                        if let Some(last) = steps.last_mut() {
+                            if last.kind == "tool" && last.name == *name {
+                                last.status = "aborted".to_string();
+                            }
+                        }
+                    }
+                }
+                results.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": output
+                }));
+                index += 1;
             }
-            let output = if allowed {
-                job.run_tool(id, name, &arguments).await
-            } else {
-                "Tool call denied by user.".to_string()
-            };
-            let duration_ms = started.elapsed().as_millis() as i64;
-            job.emit_tool_result(id, name, &arguments, &output, !allowed, duration_ms);
-            results.push(json!({
-                "role": "tool",
-                "tool_call_id": id,
-                "content": output
-            }));
         }
-        if cancelled { break; }
         for result in results {
             messages.push(result);
         }
+        if let Ok(conn) = job.db.lock() {
+            if let Ok(raw) = serde_json::to_string(&messages) {
+                let _ = db::set_setting(&conn, &checkpoint, &raw);
+                let _ = db::set_setting(&conn, &resume_key, &raw);
+            }
+        }
+        if cancelled { break; }
 
         if let Ok(conn) = job.db.lock() {
             if let Ok(raw) = serde_json::to_string(&messages) {

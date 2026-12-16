@@ -351,5 +351,22 @@
   "steps.tool.plan_update": "План",
   "steps.tool.verify_run": "Праверка",
   "steps.tool.background_status": "Фон",
-  "chat.jumpToLatest": "Да апошняга паведамлення"
+  "chat.jumpToLatest": "Да апошняга паведамлення",
+  "steps.error": "памылка",
+  "steps.aborted": "спынена",
+  "steps.running": "выконваецца",
+  "steps.tool.workspace_glob": "Пошук файлаў праекта",
+  "steps.tool.workspace_edit_file": "Праўка файла праекта",
+  "steps.tool.workspace_write_file": "Запіс файла праекта",
+  "steps.tool.patch": "Пакетная праўка файлаў",
+  "settings.chatWallpaper": "Фон чата",
+  "settings.chatWallpaperHint": "Выберыце шпалеры для вобласці чата і спосаб іх размяшчэння, як у персаналізацыі Windows.",
+  "settings.chooseWallpaper": "Выбраць выяву",
+  "settings.wallpaperError": "Не ўдалося захаваць выяву: яна занадта вялікая для лакальнага сховішча.",
+  "settings.wallpaperFit": "Размяшчэнне",
+  "settings.wallpaperFit.fill": "Запаўненне",
+  "settings.wallpaperFit.fit": "Па памеры",
+  "settings.wallpaperFit.stretch": "Расцягнуць",
+  "settings.wallpaperFit.center": "Па цэнтры",
+  "settings.wallpaperFit.tile": "Мазаіка"
 }
