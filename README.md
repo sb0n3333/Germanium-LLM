@@ -2,7 +2,7 @@
 
 Local-first AI workspace for Windows, built with Tauri 2 + React + Rust.
 
-- **Version:** 0.2.3.5 - beta
+- **Version:** 0.2.4 - beta
 - **Developer:** sb0n3
 - **Status:** public beta.
 
