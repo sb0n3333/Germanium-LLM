@@ -1,12 +1,12 @@
-import { Fragment, memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   BookOpen,
   Brain,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Clock,
   Copy,
   FileAudio,
   FileText,
@@ -30,6 +30,21 @@ import {
   type ToolStep,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import {
+  CONTACT_LOST_EVENT,
+  DETACH_EVENT,
+  END_EPSILON,
+  FOLLOW_EVENT,
+  HISTORY_SCROLL_THRESHOLD,
+  MIN_OVERFLOW,
+  ZOOM_SLACK,
+  createFollowState,
+  needsEndProbe,
+  transitionFollow,
+  type FollowEvent,
+  type FollowState,
+} from "../lib/chatScroll";
+import { useDisclosure } from "../lib/chatDisclosure";
 import { modelDisplayName, matchesModelType } from "../lib/modelNames";
 import { vendorFromModel } from "../lib/providerLogos";
 import {
@@ -95,8 +110,27 @@ export function ChatView() {
   )?.kind;
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const stickRef = useRef(true);
-  const [showJump, setShowJump] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const followRef = useRef<FollowState>(createFollowState());
+  const [following, setFollowing] = useState(true);
+  const [overflowing, setOverflowing] = useState(false);
+  const scrollTopRef = useRef(0);
+  const maxScrollRef = useRef(0);
+  const anchorRef = useRef<{ id: string; offset: number } | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
+  const heightsRef = useRef(new Map<string, number>());
+  const heightObserverRef = useRef<ResizeObserver | null>(null);
+  const lastTouchYRef = useRef(0);
+
+  const dispatchFollow = useCallback((event: FollowEvent) => {
+    const previous = followRef.current;
+    const next = transitionFollow(previous, event);
+    if (next === previous) return;
+    followRef.current = next;
+    const was = previous.type === "following";
+    const now = next.type === "following";
+    if (was !== now) setFollowing(now);
+  }, []);
 
   const isStreamingHere = streaming?.conversationId === active?.id;
   const backgroundJobs = useStore((s) => s.backgroundJobs);
@@ -116,7 +150,11 @@ export function ChatView() {
   // scrolling far down releases the older part again.
   const WINDOW_PAGE = 40;
   const WINDOW_SPAN = 120;
+  // Only used for messages that have never been laid out yet; mounted messages
+  // are measured so the spacers, the scrollbar and the load thresholds match the
+  // real content.
   const MESSAGE_ESTIMATE = 120;
+  const MESSAGE_GAP = 24;
   const [windowRange, setWindowRange] = useState({ start: 0, end: 0 });
   const expandUpRef = useRef(false);
   const prevHeightRef = useRef(0);
@@ -142,12 +180,63 @@ export function ChatView() {
   useEffect(() => {
     setWindowRange((range) => {
       if (range.end === 0) return range;
-      if (stickRef.current && messages.length > range.end) {
+      if (following && messages.length > range.end) {
         return { ...range, end: messages.length };
       }
       return range;
     });
-  }, [messages.length]);
+  }, [messages.length, following]);
+
+  // Pin the newest content to the bottom. Only while following: reading back
+  // through the history must never be yanked down by a new token.
+  const pinToEnd = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || followRef.current.type !== "following") return;
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - target) > END_EPSILON) {
+      el.scrollTop = target;
+      scrollTopRef.current = el.scrollTop;
+      maxScrollRef.current = target;
+    }
+  }, []);
+
+  // The furthest offset the browser reaches under page zoom can sit a few
+  // pixels short of scrollHeight - clientHeight. Probe by writing the end and
+  // restoring when it did not move.
+  const atReachableEnd = (el: HTMLDivElement) => {
+    const top = el.scrollTop;
+    const distance = el.scrollHeight - el.clientHeight - top;
+    if (distance <= END_EPSILON) return true;
+    if (distance > ZOOM_SLACK) return false;
+    el.scrollTop = el.scrollHeight;
+    if (el.scrollTop === top) return true;
+    el.scrollTop = top;
+    return false;
+  };
+
+  // The top-most visible message and its offset, so a size change above the
+  // viewport can be compensated while detached.
+  const captureAnchor = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (followRef.current.type === "following") {
+      anchorRef.current = null;
+      return;
+    }
+    const top = el.getBoundingClientRect().top;
+    const nodes = el.querySelectorAll<HTMLElement>("[data-message-id]");
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > top + 0.5) {
+        anchorRef.current = {
+          id: node.dataset.messageId ?? "",
+          offset: rect.top - top,
+        };
+        return;
+      }
+    }
+    anchorRef.current = null;
+  }, []);
 
   // Compensate the scroll position when older messages mount above the
   // viewport, otherwise the text jumps under the cursor. Reading scrollHeight
@@ -158,6 +247,9 @@ export function ChatView() {
     if (!el || !expandUpRef.current) return;
     expandUpRef.current = false;
     el.scrollTop += el.scrollHeight - prevHeightRef.current;
+    scrollTopRef.current = el.scrollTop;
+    maxScrollRef.current = Math.max(0, el.scrollHeight - el.clientHeight);
+    captureAnchor();
   });
 
   const loadOlder = () => {
@@ -184,26 +276,113 @@ export function ChatView() {
     setWindowRange({ start: windowStart, end: windowStart + WINDOW_SPAN });
   };
 
-  useEffect(() => {
+  // A fresh conversation starts out following, whatever the last one did.
+  // Declared before the pinning effect so the state is reset first.
+  useLayoutEffect(() => {
+    followRef.current = createFollowState();
+    setFollowing(true);
+    anchorRef.current = null;
+    if (settleTimerRef.current != null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
     const el = scrollRef.current;
-    if (!el) return;
-    // Only follow the stream while the user is pinned to the bottom. Reading
-    // back through the history must never be yanked down by a new token.
-    if (!stickRef.current) return;
-    el.scrollTop = el.scrollHeight;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      scrollTopRef.current = el.scrollTop;
+      maxScrollRef.current = Math.max(0, el.scrollHeight - el.clientHeight);
+      setOverflowing(maxScrollRef.current > MIN_OVERFLOW);
+    }
+    captureAnchor();
+  }, [active?.id, captureAnchor]);
+
+  // Pin in the same frame as the content that changed, before paint, so a
+  // growing tool run or a streamed token never paints with the view left behind.
+  useLayoutEffect(() => {
+    if (followRef.current.type === "following") pinToEnd();
   }, [
+    active?.id,
     messages.length,
     streaming?.text,
     streaming?.reasoning,
     streaming?.timeline?.length,
+    windowStart,
+    windowEnd,
+    pinToEnd,
   ]);
 
+  // Async growth (font swap, deferred markdown, a diff opening) resizes the
+  // content without a render: pin while following, compensate above the anchor
+  // while detached.
   useEffect(() => {
-    stickRef.current = true;
-    setShowJump(false);
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [active?.id]);
+    const content = contentRef.current;
+    if (!content) return;
+    const observer = new ResizeObserver(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      setOverflowing(el.scrollHeight - el.clientHeight > MIN_OVERFLOW);
+      if (followRef.current.type === "following") {
+        pinToEnd();
+        return;
+      }
+      const anchor = anchorRef.current;
+      if (!anchor || !anchor.id) return;
+      const node = content.querySelector<HTMLElement>(
+        `[data-message-id="${CSS.escape(anchor.id)}"]`,
+      );
+      if (!node) return;
+      const offset = node.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      const delta = offset - anchor.offset;
+      if (Math.abs(delta) > END_EPSILON) {
+        el.scrollTop = Math.max(0, el.scrollTop + delta);
+        scrollTopRef.current = el.scrollTop;
+      }
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [active?.id, pinToEnd]);
+
+  useEffect(() => {
+    const up = () => dispatchFollow({ type: "pointer.up" });
+    const blur = () => dispatchFollow(CONTACT_LOST_EVENT);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      window.removeEventListener("blur", blur);
+    };
+  }, [dispatchFollow]);
+
+  useEffect(
+    () => () => {
+      heightObserverRef.current?.disconnect();
+      if (settleTimerRef.current != null) {
+        window.clearTimeout(settleTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  // Measure mounted messages so the spacers of the hidden ones, the scrollbar
+  // and the load thresholds reflect real heights rather than a constant guess.
+  const observeHeight = useCallback((node: HTMLElement | null) => {
+    if (!node) return undefined;
+    if (!heightObserverRef.current) {
+      heightObserverRef.current = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const el = entry.target as HTMLElement;
+          const id = el.dataset.messageId;
+          if (!id) continue;
+          const height = entry.borderBoxSize?.[0]?.blockSize ?? el.offsetHeight;
+          if (height > 0) heightsRef.current.set(id, height);
+        }
+      });
+    }
+    heightObserverRef.current.observe(node);
+    return () => heightObserverRef.current?.unobserve(node);
+  }, []);
 
   useEffect(() => {
     if (!pendingMessageId) return;
@@ -222,6 +401,9 @@ export function ChatView() {
     const timer = window.setTimeout(() => {
       const el = document.getElementById(`msg-${pendingMessageId}`);
       if (el) {
+        // Jumping to a message is navigation: the view must stay there even
+        // though the turn at the bottom may still be streaming.
+        dispatchFollow(DETACH_EVENT);
         el.scrollIntoView({ behavior: "smooth", block: "center" });
         el.classList.add("msg-flash");
         window.setTimeout(() => el.classList.remove("msg-flash"), 1800);
@@ -229,7 +411,7 @@ export function ChatView() {
       clearPendingMessage();
     }, 60);
     return () => window.clearTimeout(timer);
-  }, [pendingMessageId, messages, clearPendingMessage]);
+  }, [pendingMessageId, messages, clearPendingMessage, dispatchFollow]);
 
   if (!active) {
     return (
@@ -388,27 +570,102 @@ export function ChatView() {
         </div>
       )}
 
+      <div className="relative flex min-h-0 flex-1">
       <div
         ref={scrollRef}
+        data-chat-scroll
         onScroll={(e) => {
           const el = e.currentTarget;
-          const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-          stickRef.current = distance < 120;
-          setShowJump(distance > 240);
-          if (el.scrollTop < 600) loadOlder();
-          else if (distance > el.clientHeight * 2) trimNewer();
-          else if (distance < 600) extendNewer();
+          const scrollTop = el.scrollTop;
+          const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+          const previousTop = scrollTopRef.current;
+          const previousMaxScroll = maxScrollRef.current;
+          scrollTopRef.current = scrollTop;
+          maxScrollRef.current = maxScroll;
+          dispatchFollow({
+            type: "scroll",
+            scrollTop,
+            previousTop,
+            maxScroll,
+            previousMaxScroll,
+          });
+          captureAnchor();
+          setOverflowing(maxScroll > MIN_OVERFLOW);
+          const state = followRef.current;
+          if (state.type === "detached" || maxScroll <= MIN_OVERFLOW) {
+            if (scrollTop < HISTORY_SCROLL_THRESHOLD) loadOlder();
+            if (state.type === "detached") {
+              const distance = maxScroll - scrollTop;
+              if (distance > el.clientHeight * 2) trimNewer();
+              else if (distance < 600) extendNewer();
+            }
+          }
+          if (state.type === "detached" && state.endPending) {
+            if (settleTimerRef.current != null) {
+              window.clearTimeout(settleTimerRef.current);
+            }
+            settleTimerRef.current = window.setTimeout(() => {
+              settleTimerRef.current = null;
+              const current = scrollRef.current;
+              if (!current) return;
+              const reached =
+                needsEndProbe(followRef.current) && atReachableEnd(current);
+              dispatchFollow({
+                type: "scroll.settled",
+                atReachableEnd: reached,
+              });
+            }, 120);
+          }
         }}
-        className="relative flex-1 overflow-y-auto"
+        onWheel={(e) => {
+          const el = scrollRef.current;
+          if (!el) return;
+          dispatchFollow({
+            type: "scroll.intent",
+            upward: e.deltaY < 0,
+            overflow: el.scrollHeight - el.clientHeight > MIN_OVERFLOW,
+          });
+        }}
+        onPointerDown={(e) => {
+          // The secondary button opens the context menu and can swallow its
+          // release; the middle button stays, as its drag autoscrolls.
+          if (e.button === 2) return;
+          dispatchFollow({ type: "pointer.down" });
+        }}
+        onTouchStart={(e) => {
+          const touch = e.touches[0];
+          if (!touch) return;
+          lastTouchYRef.current = touch.clientY;
+          dispatchFollow({ type: "touch.start", nested: false });
+        }}
+        onTouchMove={(e) => {
+          const current = e.touches[0]?.clientY;
+          if (current == null) return;
+          const previous = lastTouchYRef.current;
+          lastTouchYRef.current = current;
+          // Dragging the content downward reveals earlier messages.
+          if (current <= previous) return;
+          const el = scrollRef.current;
+          dispatchFollow({
+            type: "touch.drag",
+            overflow: !!el && el.scrollHeight - el.clientHeight > MIN_OVERFLOW,
+          });
+        }}
+        onTouchEnd={() => dispatchFollow({ type: "touch.end" })}
+        onTouchCancel={() => dispatchFollow({ type: "touch.end" })}
+        className="relative flex-1 overflow-y-auto [overflow-anchor:none]"
       >
         <div
+          ref={contentRef}
           key={active.id}
           className="view-in mx-auto flex max-w-3xl flex-col gap-6 px-5 py-6"
         >
           {windowStart > 0 && (
             <div
               aria-hidden
-              style={{ height: windowStart * MESSAGE_ESTIMATE }}
+              style={{
+                height: hiddenMessagesHeight(messages, heightsRef.current, 0, windowStart, MESSAGE_ESTIMATE, MESSAGE_GAP),
+              }}
             />
           )}
           {windowMessages.map((m, offset) => {
@@ -423,10 +680,11 @@ export function ChatView() {
               <Fragment key={m.id}>
                 <div
                   id={`msg-${m.id}`}
+                  ref={observeHeight}
                   data-message-id={m.id}
                   data-context-message={m.id}
                   data-context-role={m.role}
-                  className="scroll-mt-6 rounded-xl [content-visibility:auto] [contain-intrinsic-size:auto_200px]"
+                  className="scroll-mt-6 rounded-xl"
                   onContextMenu={(event) => {
                     // Keep the native menu away; App builds the themed one.
                     event.preventDefault();
@@ -448,7 +706,14 @@ export function ChatView() {
             <div
               aria-hidden
               style={{
-                height: (messages.length - windowEnd) * MESSAGE_ESTIMATE,
+                height: hiddenMessagesHeight(
+                  messages,
+                  heightsRef.current,
+                  windowEnd,
+                  messages.length,
+                  MESSAGE_ESTIMATE,
+                  MESSAGE_GAP,
+                ),
               }}
             />
           )}
@@ -502,6 +767,7 @@ export function ChatView() {
               reasoningMs={streaming?.reasoningMs ?? null}
               timeline={streaming?.timeline ?? []}
               phase={streaming?.phase ?? null}
+              conversationId={active.id}
             />
           )}
 
@@ -534,21 +800,33 @@ export function ChatView() {
           ))}
         </div>
 
-        {showJump && (
-          <button
-            onClick={() => {
-              stickRef.current = true;
-              setShowJump(false);
-              scrollRef.current?.scrollTo({
-                top: scrollRef.current.scrollHeight,
-                behavior: "smooth",
+      </div>
+
+      {!following && overflowing && (
+        <button
+          type="button"
+          aria-label={t("chat.jumpToLatest")}
+          title={t("chat.jumpToLatest")}
+          onClick={() => {
+            const el = scrollRef.current;
+            dispatchFollow(FOLLOW_EVENT);
+            if (!el) return;
+            if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+              el.scrollTop = el.scrollHeight;
+            } else {
+              // Glide only the final screen: crossing the whole history smoothly
+              // would stream every message through the layout.
+              el.scrollTo({
+                top: Math.max(el.scrollTop, el.scrollHeight - el.clientHeight * 2),
               });
-            }}
-            className="sticky bottom-4 left-1/2 ml-auto mr-6 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--bg-elev)] text-[var(--text-muted)] shadow-md hover:text-[var(--text)]"
-          >
-            <ArrowDown size={16} />
-          </button>
-        )}
+              el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+            }
+          }}
+          className="absolute bottom-4 left-1/2 z-10 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--bg-elev)] text-[var(--text-muted)] shadow-md hover:text-[var(--text)]"
+        >
+          <ArrowDown size={16} />
+        </button>
+      )}
       </div>
 
       {pendingTool && <ToolConfirmCard key={pendingTool.callId} />}
@@ -566,7 +844,8 @@ export function ChatView() {
         onRemoveQueued={removeQueued}
         onClearQueue={clearQueue}
         onSend={(v, files) => {
-          stickRef.current = true;
+          // Sending a message returns the view to the newest content.
+          dispatchFollow(FOLLOW_EVENT);
           void sendMessage(v, files);
         }}
         onRemember={(text) => void rememberFact(text)}
@@ -1299,51 +1578,168 @@ function toolLabel(name: string, t: (key: string) => string): string {
     const rest = name.split("__").slice(2).join("__");
     return rest || name;
   }
-  return t(`steps.tool.${name}`);
+  const label = t(`steps.tool.${name}`);
+  return label === `steps.tool.${name}` ? name : label;
 }
 
-function ReasoningBlock({
-  thinking,
-  reasoningMs,
-  startedAt,
+/// The buckets a tool call is named by in the collapsed run header and its row
+/// title, mirroring opencode's activity groups (read, search, shell, edit,
+/// memory, MCP, everything else). The labels live under `steps.group.*`.
+type ToolCategory =
+  | "reading"
+  | "search"
+  | "shell"
+  | "edit"
+  | "memory"
+  | "mcp"
+  | "other";
+
+function toolCategory(name: string): ToolCategory {
+  if (name.startsWith("mcp__")) return "mcp";
+  switch (name) {
+    case "host_read_file":
+    case "workspace_read_file":
+    case "browser_read":
+    case "read_url":
+      return "reading";
+    case "web_search":
+    case "browser_search":
+    case "workspace_search":
+    case "workspace_list_files":
+    case "host_list_files":
+    case "browser_tabs":
+    case "browser_open":
+      return "search";
+    case "run_shell":
+    case "host_run":
+    case "terminal_run":
+    case "background_status":
+      return "shell";
+    case "host_write_file":
+    case "host_edit_file":
+    case "host_apply_patch":
+      return "edit";
+    case "memory_save":
+    case "memory_search":
+    case "memory_list":
+    case "memory_delete":
+      return "memory";
+    default:
+      return "other";
+  }
+}
+
+const TOOL_ARG_KEYS = [
+  "path",
+  "file_path",
+  "filePath",
+  "command",
+  "cmd",
+  "query",
+  "pattern",
+  "url",
+  "title",
+  "name",
+  "prompt",
+];
+
+/// One readable fragment of the call's arguments for the row summary: the
+/// path, command or query when the arguments are JSON, the first line of the
+/// raw string otherwise.
+function toolArgPreview(step: ToolStep): string {
+  const raw = step.args?.trim() ?? "";
+  if (!raw) return "";
+  let value = raw;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object") {
+      for (const key of TOOL_ARG_KEYS) {
+        const candidate = parsed[key];
+        if (typeof candidate === "string" && candidate.trim()) {
+          value = candidate;
+          break;
+        }
+      }
+    }
+  } catch {
+    // Not JSON: show the raw arguments.
+  }
+  return value.split(/\r?\n/)[0].trim();
+}
+
+function formatThoughtDuration(
+  t: (key: string, vars?: Record<string, string | number>) => string,
+  totalMs: number,
+): string {
+  const seconds = Math.max(1, Math.round(totalMs / 1000));
+  if (seconds < 60) return t("steps.durationSeconds", { n: seconds });
+  return t("steps.durationMinutes", {
+    m: Math.floor(seconds / 60),
+    s: seconds % 60,
+  });
+}
+
+/// A run of thoughts folded into one row named with how long they took, as in
+/// opencode: "Thought 3 s". Opening it shows each thought in turn.
+function ThoughtRun({
+  items,
+  live,
+  disclosureKey,
 }: {
-  thinking: string;
-  reasoningMs: number | null;
-  startedAt?: number | null;
+  items: Extract<TimelineItem, { kind: "reasoning" }>[];
+  live: boolean;
+  disclosureKey: string;
 }) {
   const { t } = useI18n();
+  const [open, setOpen] = useDisclosure(disclosureKey);
   const [now, setNow] = useState(() => Date.now());
-  const live = reasoningMs == null && startedAt != null;
+  const running =
+    live && items.some((item) => item.durationMs == null && item.startedAt != null);
   useEffect(() => {
-    if (!live) return;
+    if (!running) return;
     const id = window.setInterval(() => setNow(Date.now()), 200);
     return () => window.clearInterval(id);
-  }, [live]);
+  }, [running]);
 
-  const seconds =
-    reasoningMs != null
-      ? reasoningMs / 1000
-      : startedAt != null
-        ? Math.max(0, (now - startedAt) / 1000)
-        : null;
-  const heading =
-    seconds != null
-      ? t("chat.thoughtFor", { n: Math.max(1, Math.round(seconds)) })
-      : t("steps.thought");
+  let total = 0;
+  let known = true;
+  for (const item of items) {
+    if (item.durationMs != null) total += item.durationMs;
+    else if (item.startedAt != null) total += Math.max(0, now - item.startedAt);
+    else {
+      known = false;
+      break;
+    }
+  }
+  const heading = known
+    ? `${t("steps.thought")} ${formatThoughtDuration(t, total)}`
+    : t("steps.thought");
 
   return (
-    <details className="rounded-lg border border-[var(--border)] bg-[var(--bg-elev-2)] px-3 py-2">
-      <summary className="flex cursor-pointer items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-muted)]">
-        <Clock size={12} />
-        {heading}
-        {live && (
-          <span className="ml-0.5 h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
-        )}
-      </summary>
-      <div className="mt-2 whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--text-muted)]">
-        {thinking}
-      </div>
-    </details>
+    <div className="min-w-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex w-fit max-w-full items-center gap-1.5 rounded-md py-0.5 text-left text-[12.5px] leading-[1.5] hover:bg-[var(--bg-elev)]"
+      >
+        <span className={cx("whitespace-nowrap font-semibold text-[var(--text)]", running && "animate-pulse")}>
+          {heading}
+        </span>
+      </button>
+      {open && (
+        <div className="mt-1.5 space-y-2 pl-0.5">
+          {items.map((item, index) => (
+            <div
+              key={index}
+              className="whitespace-pre-wrap text-[12px] leading-relaxed text-[var(--text-muted)]"
+            >
+              {item.text}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1369,20 +1765,38 @@ function DiffLines({ lines }: { lines: string[] }) {
   );
 }
 
-function StepRow({ step }: { step: ToolStep }) {
+/// One tool call inside an opened run: a single line named by its category
+/// ("Read nested-rail.ts", "Shell cd ..."), click to show arguments, diff or
+/// output in place. No card frame; the vertical rail of the column groups it.
+function ToolRow({
+  step,
+  disclosureKey,
+}: {
+  step: ToolStep;
+  disclosureKey: string;
+}) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const isFile = step.name === "host_write_file" || step.name === "host_edit_file";
-  const label = toolLabel(step.name, t);
+  const [open, setOpen] = useDisclosure(disclosureKey);
+  const category = toolCategory(step.name);
+  const title =
+    category === "other" ? toolLabel(step.name, t) : t(`steps.group.${category}`);
+  const preview = toolArgPreview(step);
   return (
-    <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-elev)] px-2.5 py-1.5">
-      <div className="flex items-center gap-2">
-        {isFile ? <FileText size={12} /> : <Wrench size={12} />}
-        <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--text)]">
-          {label}
-        </span>
+    <div className="min-w-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex w-full min-w-0 items-baseline gap-2 rounded-md py-0.5 text-left text-[12.5px] leading-[1.5] hover:bg-[var(--bg-elev)]"
+      >
+        <span className="shrink-0 font-semibold text-[var(--text)]">{title}</span>
+        {preview && (
+          <span className="min-w-0 flex-1 truncate font-normal text-[var(--text-muted)]">
+            {preview}
+          </span>
+        )}
         {step.denied && (
-          <span className="rounded-full border border-[var(--danger)]/50 px-1.5 py-0.5 text-[9.5px] text-[var(--danger)]">
+          <span className="shrink-0 rounded-full border border-[var(--danger)]/50 px-1.5 py-0.5 text-[9.5px] text-[var(--danger)]">
             {t("steps.denied")}
           </span>
         )}
@@ -1392,15 +1806,9 @@ function StepRow({ step }: { step: ToolStep }) {
             <span className="text-red-500">−{step.diff.removed}</span>
           </span>
         )}
-        <button
-          onClick={() => setOpen((value) => !value)}
-          className="shrink-0 text-[10px] text-[var(--text-faint)] hover:text-[var(--text)]"
-        >
-          {open ? t("steps.hide") : t("steps.details")}
-        </button>
-      </div>
+      </button>
       {open && (
-        <div className="mt-1.5 space-y-1">
+        <div className="mt-1 space-y-1">
           {step.args && (
             <p className="break-all font-mono text-[10px] text-[var(--text-faint)]">
               {step.args}
@@ -1419,42 +1827,140 @@ function StepRow({ step }: { step: ToolStep }) {
   );
 }
 
-function Timeline({ items, live }: { items: TimelineItem[]; live: boolean }) {
-  if (items.length === 0) return null;
+type StepRun =
+  | { kind: "thought"; items: Extract<TimelineItem, { kind: "reasoning" }>[]; index: number }
+  | { kind: "tool"; item: Extract<TimelineItem, { kind: "tool" }>; index: number }
+  | { kind: "text"; item: Extract<TimelineItem, { kind: "text" }>; index: number };
+
+/// A stretch of tool calls and thoughts between two texts, folded into one row
+/// named by what it used ("Used 10 Read and Shell"). It reads the same while
+/// the turn runs and after it finishes — nothing collapses at the end — and
+/// opens into a column beside a vertical rail, with sticky header.
+function ToolRun({
+  items,
+  live,
+  baseKey,
+}: {
+  items: TimelineItem[];
+  live: boolean;
+  baseKey: string;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useDisclosure(`context:${baseKey}`);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  const tools = items.filter(
+    (item): item is Extract<TimelineItem, { kind: "tool" }> => item.kind === "tool",
+  );
+  const names: string[] = [];
+  for (const item of tools) {
+    const category = toolCategory(item.step.name);
+    const label =
+      category === "other" ? toolLabel(item.step.name, t) : t(`steps.group.${category}`);
+    if (!names.includes(label)) names.push(label);
+  }
+  const joined =
+    names.length <= 1
+      ? (names[0] ?? "")
+      : `${names.slice(0, -1).join(", ")} ${t("steps.and")} ${names[names.length - 1]}`;
+  const title = `${t("steps.used")} ${tools.length}${joined ? ` ${joined}` : ""}`;
+
+  const toggle = (next: boolean) => {
+    // Collapsing from the stuck header would leave the viewport far below the
+    // group, so keep the header in place. Scroll before collapsing because the
+    // shorter content would clamp the scroll position first.
+    const root = rootRef.current;
+    const trigger = root?.querySelector<HTMLElement>('[data-slot="group-trigger"]');
+    if (!next && root && trigger) {
+      const stuck =
+        trigger.getBoundingClientRect().top -
+        root.getBoundingClientRect().top -
+        (parseFloat(getComputedStyle(trigger).marginTop) || 0);
+      if (stuck > 0) {
+        const scroller = root.closest<HTMLElement>("[data-chat-scroll]");
+        if (scroller) scroller.scrollTop = Math.max(0, scroller.scrollTop - stuck);
+      }
+    }
+    setOpen(next);
+  };
+
+  const rows: StepRun[] = [];
+  items.forEach((item, index) => {
+    if (item.kind === "reasoning") {
+      const last = rows[rows.length - 1];
+      if (last && last.kind === "thought") last.items.push(item);
+      else rows.push({ kind: "thought", items: [item], index });
+    } else if (item.kind === "tool") {
+      rows.push({ kind: "tool", item, index });
+    } else {
+      rows.push({ kind: "text", item, index });
+    }
+  });
+
   return (
-    <div className="mb-3 flex flex-col gap-1.5">
-      {items.map((item, index) => {
-        if (item.kind === "reasoning") {
-          return (
-            <ReasoningBlock
-              key={index}
-              thinking={item.text}
-              reasoningMs={item.durationMs}
-              startedAt={item.startedAt}
-            />
-          );
-        }
-        if (item.kind === "text") {
-          return (
-            <div
-              key={index}
-              className={cx(
-                "text-[14px] leading-[1.6]",
-                live && index === items.length - 1 && "stream-live",
-              )}
-            >
-              <Markdown content={item.text} />
-            </div>
-          );
-        }
-        return <StepRow key={index} step={item.step} />;
-      })}
+    <div ref={rootRef} className="min-w-0">
+      <button
+        data-slot="group-trigger"
+        type="button"
+        aria-expanded={open}
+        onClick={() => toggle(!open)}
+        className={cx(
+          "flex items-center gap-1.5 rounded-lg px-1.5 py-1 text-left text-[12.5px] leading-[1.4] transition-colors hover:bg-[var(--bg-elev)]",
+          open
+            ? "sticky top-0 z-20 -mx-1.5 w-[calc(100%+0.75rem)] bg-[var(--bg)]"
+            : "w-fit max-w-full",
+        )}
+      >
+        <span
+          className={cx(
+            "min-w-0 truncate font-medium text-[var(--text-muted)]",
+            live && "animate-pulse",
+          )}
+        >
+          {title}
+        </span>
+        <ChevronDown
+          size={12}
+          className={cx(
+            "shrink-0 text-[var(--text-faint)] transition-transform",
+            open && "rotate-180",
+          )}
+        />
+      </button>
+      {open && (
+        <div className="relative ml-3 mt-1 flex flex-col gap-2 pl-3">
+          <span
+            aria-hidden
+            className="pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-px bg-[var(--border)]"
+          />
+          {rows.map((row) =>
+            row.kind === "thought" ? (
+              <ThoughtRun
+                key={`t${row.index}`}
+                items={row.items}
+                live={live && row.index + row.items.length >= items.length}
+                disclosureKey={`${baseKey}:thought:${row.index}`}
+              />
+            ) : row.kind === "tool" ? (
+              <ToolRow
+                key={`s${row.index}`}
+                step={row.item.step}
+                disclosureKey={`${baseKey}:tool:${row.index}`}
+              />
+            ) : (
+              <div key={`x${row.index}`} className="text-[13.5px] leading-[1.6]">
+                <Markdown content={row.item.text} />
+              </div>
+            ),
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
 /// Text items stay inline; every run of tool/thought items between them becomes
-/// one collapsible line, so a long agent turn does not bury the answer.
+/// one collapsible row, so a long agent turn does not bury the answer.
 type TimelineGroup =
   | { kind: "text"; item: Extract<TimelineItem, { kind: "text" }> }
   | { kind: "steps"; items: TimelineItem[] };
@@ -1476,42 +1982,13 @@ function groupTimeline(items: TimelineItem[]): TimelineGroup[] {
   return groups;
 }
 
-function TimelineGroup({
-  items,
-  live,
-}: {
-  items: TimelineItem[];
-  live: boolean;
-}) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const tools = items.filter((item) => item.kind === "tool").length;
-  const thoughts = items.filter((item) => item.kind === "reasoning").length;
-  const parts: string[] = [];
-  if (tools === 1) parts.push(t("steps.toolOne"));
-  else if (tools > 1) parts.push(t("steps.toolsCount", { count: tools }));
-  if (thoughts === 1) parts.push(t("steps.thoughtOne"));
-  else if (thoughts > 1)
-    parts.push(t("steps.thoughtsCount", { count: thoughts }));
-  if (live) {
-    return <Timeline items={items} live />;
-  }
-  return (
-    <div>
-      <button
-        onClick={() => setOpen((value) => !value)}
-        className="flex w-fit items-center gap-1 rounded-lg border border-transparent px-1.5 py-0.5 text-[10.5px] text-[var(--text-faint)] opacity-80 transition-colors hover:border-[var(--border)] hover:bg-[var(--bg-elev)] hover:text-[var(--text-muted)] hover:opacity-100"
-      >
-        <span className="text-[9px]">{open ? "▾" : "▸"}</span>
-        {parts.join(" · ")}
-      </button>
-      {open && (
-        <div className="mt-1.5">
-          <Timeline items={items} live={false} />
-        </div>
-      )}
-    </div>
-  );
+/// Identity of a run's first item, combined with the message and index so the
+/// stored open state names one run and not its position in a remounted slice.
+function timelineSignature(item: TimelineItem | undefined): string {
+  if (!item) return "0";
+  if (item.kind === "reasoning") return `r:${item.text.slice(0, 40)}`;
+  if (item.kind === "text") return `x:${item.text.slice(0, 40)}`;
+  return `t:${item.step.name}:${item.step.args.slice(0, 60)}`;
 }
 
 /// Older messages stored one reasoning blob plus tool steps. Rebuild the same
@@ -1565,6 +2042,7 @@ function BubbleInner({
   timeline,
   reasoningMs,
   phase = null,
+  conversationId,
 }: {
   message?: Message;
   role?: "user" | "assistant" | "system";
@@ -1577,6 +2055,7 @@ function BubbleInner({
   timeline?: TimelineItem[];
   reasoningMs?: number | null;
   phase?: string | null;
+  conversationId?: string;
 }) {
   const { t } = useI18n();
   const profile = useStore((s) => s.profile);
@@ -1618,6 +2097,9 @@ function BubbleInner({
   );
   const timelineHasText = timelineItems.some((item) => item.kind === "text");
   const timelineGroups = groupTimeline(timelineItems);
+  const disclosurePrefix = `${conversationId ?? message?.conversationId ?? "chat"}:${
+    message?.id ?? "live"
+  }`;
 
   const isUser = actualRole === "user";
 
@@ -1829,19 +2311,43 @@ function BubbleInner({
 
         {!isUser && timelineItems.length > 0 && (
           <div className="mb-1 flex flex-col gap-1.5">
-            {timelineGroups.map((group, index) =>
-              group.kind === "text" ? (
-                <div key={index} className="text-[14px] leading-[1.6]">
-                  <Markdown content={group.item.text} />
-                </div>
-              ) : (
-                <TimelineGroup
+            {timelineGroups.map((group, index) => {
+              const live = streaming && index === timelineGroups.length - 1;
+              if (group.kind === "text") {
+                return (
+                  <div
+                    key={index}
+                    className={cx("text-[14px] leading-[1.6]", live && "stream-live")}
+                  >
+                    <Markdown content={group.item.text} />
+                  </div>
+                );
+              }
+              const baseKey = `${disclosurePrefix}:${index}:${timelineSignature(group.items[0])}`;
+              const tools = group.items.filter((item) => item.kind === "tool").length;
+              if (tools === 0) {
+                const thoughts = group.items.filter(
+                  (item): item is Extract<TimelineItem, { kind: "reasoning" }> =>
+                    item.kind === "reasoning",
+                );
+                return (
+                  <ThoughtRun
+                    key={index}
+                    items={thoughts}
+                    live={live}
+                    disclosureKey={`context:${baseKey}`}
+                  />
+                );
+              }
+              return (
+                <ToolRun
                   key={index}
                   items={group.items}
-                  live={streaming && index === timelineGroups.length - 1}
+                  live={live}
+                  baseKey={baseKey}
                 />
-              ),
-            )}
+              );
+            })}
           </div>
         )}
 
@@ -2070,6 +2576,23 @@ function TypingDots() {
       ))}
     </div>
   );
+}
+
+/// Height of the messages outside the mounted window: measured heights where
+/// we have them, the estimate only for messages never laid out yet.
+function hiddenMessagesHeight(
+  messages: Message[],
+  heights: Map<string, number>,
+  from: number,
+  to: number,
+  estimate: number,
+  gap: number,
+): number {
+  let total = 0;
+  for (let i = from; i < to; i += 1) {
+    total += (heights.get(messages[i].id) ?? estimate) + gap;
+  }
+  return total;
 }
 
 async function readAttachments(files: ArrayLike<File>): Promise<Attachment[]> {

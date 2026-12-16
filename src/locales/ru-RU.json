@@ -804,5 +804,9 @@
   "menu.copyLink": "Копировать ссылку",
   "menu.copyText": "Копировать текст",
   "menu.copyMarkdown": "Копировать как Markdown",
-  "menu.editMessage": "Редактировать сообщение"
+  "menu.editMessage": "Редактировать сообщение",
+  "steps.and": "и",
+  "steps.durationSeconds": "{n} с",
+  "steps.durationMinutes": "{m} мин {s} с",
+  "chat.jumpToLatest": "К последнему сообщению"
 }
