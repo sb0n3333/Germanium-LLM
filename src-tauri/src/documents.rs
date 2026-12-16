@@ -90,25 +90,32 @@ fn decode_payload(data: &str) -> Result<Vec<u8>, String> {
 
 pub fn extract(name: &str, mime: &str, data: &str) -> Result<ExtractedDocument, String> {
     let bytes = decode_payload(data)?;
+    extract_bytes(name, mime, &bytes)
+}
+
+/// Extract from raw file bytes. The chat attachment path uses this through the
+/// raw IPC body, so a large document never has to survive a base64 round trip
+/// inside a JSON payload.
+pub fn extract_bytes(name: &str, mime: &str, bytes: &[u8]) -> Result<ExtractedDocument, String> {
     let format = detect_format(name, mime)
         .ok_or_else(|| "Unsupported document format".to_string())?;
 
     let (text, pages, mut warnings) = match format {
-        Format::Pdf => extract_pdf(&bytes)?,
-        Format::Docx => extract_docx(&bytes)?,
+        Format::Pdf => extract_pdf(bytes)?,
+        Format::Docx => extract_docx(bytes)?,
         Format::Odt => {
-            let xml = read_zip_entry(&bytes, "content.xml")?;
+            let xml = read_zip_entry(bytes, "content.xml")?;
             (
                 xml_text(&xml, "p", &["p", "h"])?,
                 None,
                 Vec::new(),
             )
         }
-        Format::Xlsx => extract_xlsx(&bytes)?,
-        Format::Pptx => extract_pptx(&bytes)?,
-        Format::Epub => extract_epub(&bytes)?,
+        Format::Xlsx => extract_xlsx(bytes)?,
+        Format::Pptx => extract_pptx(bytes)?,
+        Format::Epub => extract_epub(bytes)?,
         Format::Rtf => (
-            rtf_to_text(&String::from_utf8_lossy(&bytes)),
+            rtf_to_text(&String::from_utf8_lossy(bytes)),
             None,
             Vec::new(),
         ),

@@ -2123,9 +2123,8 @@ async function readAttachments(files: ArrayLike<File>): Promise<Attachment[]> {
         data,
       });
     } else if (isDocument) {
-      const data = await readFileAsDataUrl(file);
       try {
-        const document = await api.extractDocument(file.name, file.type, data);
+        const document = await api.extractDocument(file);
         out.push({
           name: file.name,
           mime: file.type || "application/octet-stream",
@@ -2138,6 +2137,7 @@ async function readAttachments(files: ArrayLike<File>): Promise<Attachment[]> {
           warnings: document.warnings,
         });
       } catch (error) {
+        console.error("document extraction failed", error);
         out.push({
           name: file.name,
           mime: file.type || "application/octet-stream",
@@ -2307,8 +2307,11 @@ function AttachmentChips({
             )}
             <span className="max-w-[160px] truncate">{a.name}</span>
             {a.kind === "text" && a.error ? (
-              <span className="whitespace-nowrap text-[10px]">
-                {t("documents.failed")}
+              <span
+                className="max-w-[220px] truncate text-[10px]"
+                title={a.error}
+              >
+                {a.error.replace(/^Error:\s*/i, "").split("\n")[0]}
               </span>
             ) : a.kind === "text" && a.chars ? (
               <span className="whitespace-nowrap text-[10px] text-[var(--text-faint)]">

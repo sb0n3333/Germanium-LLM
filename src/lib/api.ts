@@ -434,6 +434,15 @@ export type AimpStatus = {
   durationMs: number;
 };
 
+/// File names can contain Cyrillic, so they travel as base64 inside an ASCII
+/// header. The backend decodes them back to UTF-8.
+function base64Header(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
 export const api = {
   listProviders: () => invoke<Provider[]>("list_providers"),
   saveProvider: (input: ProviderInput) =>
@@ -459,8 +468,17 @@ export const api = {
     invoke<void>("add_model", { providerId, modelId, kind }),
   setModelKind: (id: string, kind: string) =>
     invoke<void>("set_model_kind", { id, kind }),
-  extractDocument: (name: string, mime: string, data: string) =>
-    invoke<ExtractedDocument>("extract_document", { name, mime, data }),
+  extractDocument: async (file: File) =>
+    invoke<ExtractedDocument>(
+      "extract_document",
+      new Uint8Array(await file.arrayBuffer()),
+      {
+        headers: {
+          "x-file-name": base64Header(file.name),
+          "x-file-mime": base64Header(file.type || ""),
+        },
+      },
+    ),
   deleteModel: (id: string) => invoke<void>("delete_model", { id }),
   setModelEnabled: (id: string, enabled: boolean) =>
     invoke<void>("set_model_enabled", { id, enabled }),

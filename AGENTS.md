@@ -209,7 +209,7 @@ OpenAI-compatible servers disagree on how thinking is disabled, so exactly one s
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.3.4)
+## Current state (0.2.3.5)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
@@ -231,6 +231,7 @@ Release history:
 - **0.2.3** fixes long-chat responsiveness: the lazy message window now applies to freshly loaded conversations (it used to mount the whole history), streamed deltas are batched every 40 ms, the streaming markdown parse is deferred, the sidebar and message list stop re-rendering per token, and a new chat can be created while another conversation is still streaming.
 - **0.2.3.2** fixes editing: `send_chat` takes an `edit` flag so an edited message keeps its exact parent instead of falling back to the active leaf, which used to append an edit of the first (root) message after the answer; closing the inline editor also drops its draft.
 - **0.2.3.3** fixes reasoning-off quality: a switch that answered normally while still streaming thinking is no longer stored as accepted, it is marked ineffective per endpoint and model and skipped; when nothing is left no reasoning field is sent, so the model keeps its default thinking budget, and that thinking is shown and persisted instead of silently dropped.
+- **0.2.3.5** sends document attachments as a raw IPC body instead of a base64 data URL inside JSON, so large files reach the parser at all, keeps the base64 command for knowledge-base imports, and shows the real extraction error in the attachment chip instead of a generic label.
 - **0.2.3.4** fixes PDF attachments: `pdf-extract` moves from 0.7 to 0.12 (the old parser failed or panicked on ordinary modern files), the parser call is wrapped in `catch_unwind`, and document extraction no longer caps file size, archive expansion or extracted length.
 
 Tool execution modes in `tools.rs`:
@@ -242,7 +243,7 @@ Tool execution modes in `tools.rs`:
 
 | Version | Scope |
 |---------|-------|
-| **0.2.3.4** | Fix PDF attachments: modern `pdf-extract`, panic guard, no document size or length caps |
+| **0.2.3.5** | Document attachments travel as a raw IPC body; real extraction errors surface in the chip |
 
 ### Still experimental in 0.2.1.7
 

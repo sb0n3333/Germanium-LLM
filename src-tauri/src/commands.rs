@@ -597,13 +597,36 @@ pub fn add_model(
     })
 }
 
+/// Extract a document sent as a raw IPC body. The file name and MIME type ride
+/// along as base64 headers, because HTTP header values are ASCII only and users
+/// attach files with Cyrillic names. Raw bytes avoid a multi-megabyte JSON
+/// string and the base64 round trip that used to break large PDFs.
 #[tauri::command]
-pub fn extract_document(
-    name: String,
-    mime: String,
-    data: String,
-) -> Result<documents::ExtractedDocument, String> {
-    documents::extract(&name, &mime, &data)
+pub fn extract_document(request: tauri::ipc::Request) -> Result<documents::ExtractedDocument, String> {
+    let header = |key: &str| -> Option<String> {
+        let raw = request.headers().get(key)?.to_str().ok()?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(raw.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        decoded.or_else(|| Some(raw.to_string()))
+    };
+    let name = header("x-file-name").unwrap_or_else(|| "document".to_string());
+    let mime = header("x-file-mime").unwrap_or_default();
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => documents::extract_bytes(&name, &mime, bytes),
+        _ => {
+            // Older frontends still send the base64 JSON payload.
+            let tauri::ipc::InvokeBody::Json(value) = request.body() else {
+                return Err("expected file bytes".to_string());
+            };
+            let data = value
+                .get("data")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| "expected file bytes".to_string())?;
+            documents::extract(&name, &mime, data)
+        }
+    }
 }
 
 #[tauri::command]
