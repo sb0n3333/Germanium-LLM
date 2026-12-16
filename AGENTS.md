@@ -10,6 +10,7 @@ Germanium is a local-first AI chat client for Windows.
 - Backend: Rust + Tauri 2 + rusqlite (SQLite)
 - UI: IBM Plex Sans bundled locally, custom graphite theme system
 - No accounts, no telemetry. API keys live in Windows Credential Manager.
+- License: GPL-2.0-or-later (`LICENSE.md`); third-party notices in `THIRD-PARTY-NOTICES.md` (ported opencode code is MIT).
 - Current line: `0.2.x` beta.
 
 User-facing docs: [README.md](./README.md) and [LICENSE.md](./LICENSE.md). This file is for development agents.

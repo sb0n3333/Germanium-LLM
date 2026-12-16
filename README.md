@@ -170,3 +170,14 @@ GitHub: https://github.com/sb0n3333/Germanium-LLM/releases
 
 Installers are NSIS builds in `src-tauri/target/release/bundle/nsis/`; GitHub releases also provide source archives for each tag.
 
+## License
+
+Germanium is free software: you can redistribute it and/or modify it under the
+terms of the **GNU General Public License** as published by the Free Software
+Foundation, either version 2 of the License, or (at your option) any later
+version. See [LICENSE.md](./LICENSE.md) for the full text.
+
+Third-party components keep their own licenses; see
+[THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md). In particular, the chat scroll
+model and tool timeline are ported from opencode (MIT).
+
