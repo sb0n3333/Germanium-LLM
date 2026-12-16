@@ -273,7 +273,7 @@
   "knowledge.indexed": "Проиндексировано фрагментов: {count}",
   "knowledge.pasted": "Вставленный текст",
   "knowledge.noEmbeddingModels": "Нет моделей эмбеддингов — включите модель в Настройки → Модели.",
-  "knowledge.attach": "???? ?????? ??? ????? ????",
+  "knowledge.attach": "Базы знаний для этого чата",
   "knowledge.none": "Без базы знаний",
   "images.title": "Генерация изображений",
   "images.prompt": "Описание",
@@ -822,7 +822,10 @@
   "settings.wallpaperFit.stretch": "Растянуть",
   "settings.wallpaperFit.center": "По центру",
   "settings.wallpaperFit.tile": "Замостить",
-  "knowledge.selectedCount": "???????: {count}",
-  "knowledge.attachHint": "???????? ???? ??? ????????? ??? ?????? ? ?????? ??????? ????????? ?? ???? ?????????.",
-  "knowledge.formatsHint": "??????????????: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML ? ????????? ??????? (TXT, Markdown, CSV, JSON, YAML, XML, ??? ? ??????)."
+  "knowledge.selectedCount": "Выбрано: {count}",
+  "knowledge.attachHint": "Отметьте одну или несколько баз знаний — модель получит фрагменты из всех выбранных.",
+  "knowledge.formatsHint": "Поддерживаются: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML и текстовые форматы (TXT, Markdown, CSV, JSON, YAML, XML, код и другие).",
+  "knowledge.noneSelected": "Базы знаний не выбраны",
+  "knowledge.selectAll": "Выбрать все",
+  "knowledge.clearSelection": "Очистить"
 }

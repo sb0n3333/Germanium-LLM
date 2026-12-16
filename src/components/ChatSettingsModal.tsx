@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { X } from "lucide-react";
+import { ChevronDown, X } from "lucide-react";
 import { api, type PermissionEntry } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useStore } from "../store";
@@ -40,6 +40,7 @@ export function ChatSettingsModal() {
   const setReasoning = useStore((s) => s.setReasoning);
 
   const [bases, setBases] = useState<{ id: string; name: string }[]>([]);
+  const [basesOpen, setBasesOpen] = useState(false);
   const [tags, setTags] = useState("");
   const [temp, setTemp] = useState<number | null>(null);
   const [permissions, setPermissions] = useState<PermissionEntry[]>([]);
@@ -63,12 +64,21 @@ export function ChatSettingsModal() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
+  const reloadBases = async () => {
+    try {
+      const list = await api.listKnowledgeBases();
+      setBases(list.map((b) => ({ id: b.id, name: b.name })));
+    } catch {
+      // Keep the previous list if the refresh fails.
+    }
+  };
+
   useEffect(() => {
-    void api
-      .listKnowledgeBases()
-      .then((list) => setBases(list.map((b) => ({ id: b.id, name: b.name }))))
-      .catch(() => undefined);
-  }, []);
+    setBasesOpen(false);
+    if (!id) return;
+    void reloadBases();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
 
   useEffect(() => {
     setTags(conv?.tags.join(", ") ?? "");
@@ -146,6 +156,12 @@ export function ChatSettingsModal() {
       ? Array.from(new Set([...selectedBases, baseId]))
       : selectedBases.filter((value) => value !== baseId);
     void setConversationKnowledge(conv.id, next);
+  };
+  const setAllBases = (checked: boolean) => {
+    void setConversationKnowledge(
+      conv.id,
+      checked ? bases.map((base) => base.id) : [],
+    );
   };
 
   return (
@@ -412,47 +428,107 @@ export function ChatSettingsModal() {
             </div>
           </section>
 
-          {bases.length > 0 && (
-            <section className="space-y-1.5">
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
-                  {t("knowledge.attach")}
-                </span>
-                {selectedBases.length > 0 && (
-                  <span className="text-[10.5px] text-[var(--text-faint)]">
-                    {t("knowledge.selectedCount", { count: selectedBases.length })}
-                  </span>
+          <section className="space-y-1.5">
+            <span className="block text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+              {t("knowledge.attach")}
+            </span>
+            <button
+              type="button"
+              aria-expanded={basesOpen}
+              onClick={() => {
+                if (!basesOpen) void reloadBases();
+                setBasesOpen((open) => !open);
+              }}
+              className="ui-select flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-elev-2)] px-2.5 py-1.5 text-left text-[12px] text-[var(--text)]"
+            >
+              <span
+                className={cx(
+                  "min-w-0 flex-1 truncate",
+                  selectedBases.length === 0 && "text-[var(--text-faint)]",
                 )}
-              </div>
-              <div className="grid gap-1 sm:grid-cols-2">
-                {bases.map((base) => {
-                  const checked = selectedBases.includes(base.id);
-                  return (
-                    <label
-                      key={base.id}
-                      className={cx(
-                        "flex cursor-pointer items-center gap-2 rounded-md border px-2 py-1.5 text-[11.5px]",
-                        checked
-                          ? "border-[var(--accent)] text-[var(--text)]"
-                          : "border-[var(--border)] text-[var(--text-muted)]",
-                      )}
+              >
+                {selectedBases.length === 0
+                  ? t("knowledge.noneSelected")
+                  : bases
+                      .filter((base) => selectedBases.includes(base.id))
+                      .map((base) => base.name)
+                      .join(", ") ||
+                    t("knowledge.selectedCount", {
+                      count: selectedBases.length,
+                    })}
+              </span>
+              {selectedBases.length > 0 && (
+                <span className="shrink-0 rounded-full bg-[var(--bg-hover)] px-1.5 text-[10.5px] text-[var(--text-faint)]">
+                  {selectedBases.length}
+                </span>
+              )}
+              <ChevronDown
+                size={14}
+                className={cx(
+                  "shrink-0 text-[var(--text-faint)] transition-transform",
+                  basesOpen && "rotate-180",
+                )}
+              />
+            </button>
+            {basesOpen && (
+              <div className="surface-raised space-y-1 rounded-lg border border-[var(--border)] bg-[var(--bg-elev-2)] p-1.5">
+                {bases.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <button
+                      type="button"
+                      onClick={() => setAllBases(true)}
+                      className="text-[10.5px] text-[var(--accent)] hover:underline"
                     >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(e) => toggleBase(base.id, e.target.checked)}
-                        className="h-3.5 w-3.5 accent-[var(--accent)]"
-                      />
-                      <span className="min-w-0 flex-1 truncate">{base.name}</span>
-                    </label>
-                  );
-                })}
+                      {t("knowledge.selectAll")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAllBases(false)}
+                      className="text-[10.5px] text-[var(--text-faint)] hover:text-[var(--text)]"
+                    >
+                      {t("knowledge.clearSelection")}
+                    </button>
+                  </div>
+                )}
+                <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                  {bases.map((base) => {
+                    const checked = selectedBases.includes(base.id);
+                    return (
+                      <label
+                        key={base.id}
+                        className={cx(
+                          "flex cursor-pointer items-center gap-2 rounded-md border px-2 py-1.5 text-[11.5px]",
+                          checked
+                            ? "border-[var(--accent)] text-[var(--text)]"
+                            : "border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)]",
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            toggleBase(base.id, e.target.checked)
+                          }
+                          className="h-3.5 w-3.5 accent-[var(--accent)]"
+                        />
+                        <span className="min-w-0 flex-1 truncate">
+                          {base.name}
+                        </span>
+                      </label>
+                    );
+                  })}
+                  {bases.length === 0 && (
+                    <p className="px-2 py-2 text-[11.5px] text-[var(--text-faint)]">
+                      {t("knowledge.empty")}
+                    </p>
+                  )}
+                </div>
               </div>
-              <p className="text-[11px] leading-relaxed text-[var(--text-faint)]">
-                {t("knowledge.attachHint")}
-              </p>
-            </section>
-          )}
+            )}
+            <p className="text-[11px] leading-relaxed text-[var(--text-faint)]">
+              {t("knowledge.attachHint")}
+            </p>
+          </section>
 
           <section className="grid grid-cols-2 gap-2 border-t border-[var(--border)] pt-3">
             <label className="space-y-1">

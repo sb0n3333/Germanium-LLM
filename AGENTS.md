@@ -211,12 +211,13 @@ OpenAI-compatible servers disagree on how thinking is disabled, so exactly one s
 - Do not add telemetry or accounts.
 
 
-## Current state (0.2.5)
+## Current state (0.2.5-1)
 
 Shipped: providers (OpenAI-compatible, Anthropic, Gemini AI Studio, Vertex AI), chat streaming/reasoning/cancel, Dialog/Agent modes, `/compact`, queue, cross-chat memory, MCP (stdio / Streamable HTTP / legacy SSE), web search, WSL sandbox, host files and PowerShell, GUI control, attachments, speech, image/video/decision/knowledge studios, themes, locales, dock, Agent Workspace and tool execution modes.
 
 Release history:
 
+- **0.2.5-1** reworks RAG: chat settings uses an expanding multi-select with checkboxes for every knowledge base, a chat can attach several bases, retrieval merges hits across all selected bases and surfaces errors, and knowledge-base/attachment extraction accepts PDF, Office/ODF documents and spreadsheets, EPUB, RTF, HTML plus plain-text/code formats (UTF-8/UTF-16/Windows-1251). All six locales are synchronized to the full 829-key set.
 - **0.2.5** ports opencode's tool behavior and rebuilds the OpenCode-Variant runner: bounded tool output (2000 lines / 50 KiB saved to `tool-output/tool_<id>.txt`), runtime argument validation against the advertised JSON schema, paged numbered reads (`workspace_read_file`, `host_read_file`), regex/literal/include `workspace_search`, `workspace_glob`, `workspace_edit_file` (exact with whitespace/typography fallback and CRLF preservation), `workspace_write_file`, opencode-grammar `patch` (`*** Begin Patch`) beside `host_apply_patch`, `run_shell`/`host_run` `timeout` (foreground timeouts move to the background), plan item statuses, model policy (GPT-5+ gets `patch`, others get edit/write), and an OpenCode runner with parallel safe tool calls, persisted tool call checkpoints, orphan settlement on load, aborted results on stop and retries for 429/5xx/network errors. New timeline statuses `running`/`error`/`aborted` render as badges. Adds a chat wallpaper (`germanium.chatWallpaper`, `germanium.chatWallpaperFit`) with Windows-style fit modes `fill`/`fit`/`stretch`/`center`/`tile`, configured in Settings → General.
 - **0.1.16** introduced the tabbed right dock and the embedded Edge WebView2 browser.
 - **0.2.0** added Windows GUI control with approvals and closed the 0.2.0 checklist.

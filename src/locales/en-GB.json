@@ -824,5 +824,8 @@
   "settings.wallpaperFit.tile": "Tile",
   "knowledge.selectedCount": "{count} selected",
   "knowledge.attachHint": "Check one or more knowledge bases. Excerpts from all selected bases are added to the model context.",
-  "knowledge.formatsHint": "Supported files: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML and plain text formats (TXT, Markdown, CSV, JSON, YAML, XML, code and others)."
+  "knowledge.formatsHint": "Supported files: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML and plain text formats (TXT, Markdown, CSV, JSON, YAML, XML, code and others).",
+  "knowledge.noneSelected": "No knowledge bases selected",
+  "knowledge.selectAll": "Select all",
+  "knowledge.clearSelection": "Clear"
 }
