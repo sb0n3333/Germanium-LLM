@@ -1,4 +1,4 @@
-//! Text extraction for document attachments (PDF, DOCX, ODT, XLSX, PPTX, EPUB, RTF).
+﻿//! Text extraction for document attachments (PDF, DOCX, ODT, XLSX, PPTX, EPUB, RTF).
 
 use std::io::{Cursor, Read};
 
@@ -6,11 +6,6 @@ use base64::Engine as _;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::Serialize;
-
-const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
-const MAX_DOC_CHARS: usize = 200_000;
-const MAX_UNPACKED_BYTES: usize = 120 * 1024 * 1024;
-const MAX_ZIP_ENTRIES: usize = 4000;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,29 +83,13 @@ fn decode_payload(data: &str) -> Result<Vec<u8>, String> {
         Some(index) => &data[index + 8..],
         None => data,
     };
-    let payload = payload.trim();
-    // Reject an oversized payload before allocating the decoded buffer:
-    // 4 base64 chars carry 3 bytes, so `len * 3 / 4` is a safe upper bound.
-    let estimated = payload.len().saturating_mul(3) / 4;
-    if estimated > MAX_FILE_BYTES + 1024 {
-        return Err(format!(
-            "File is too large: {} MB maximum",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
-    }
     base64::engine::general_purpose::STANDARD
-        .decode(payload)
+        .decode(payload.trim())
         .map_err(|error| format!("Invalid file data: {error}"))
 }
 
 pub fn extract(name: &str, mime: &str, data: &str) -> Result<ExtractedDocument, String> {
     let bytes = decode_payload(data)?;
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(format!(
-            "File is too large: {} MB maximum",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
-    }
     let format = detect_format(name, mime)
         .ok_or_else(|| "Unsupported document format".to_string())?;
 
@@ -135,16 +114,9 @@ pub fn extract(name: &str, mime: &str, data: &str) -> Result<ExtractedDocument, 
         ),
     };
 
-    let mut text = normalize(&text);
+    let text = normalize(&text);
     if text.is_empty() {
         warnings.push("empty".to_string());
-    }
-    let chars = text.chars().count();
-    let mut truncated = false;
-    if chars > MAX_DOC_CHARS {
-        text = text.chars().take(MAX_DOC_CHARS).collect();
-        truncated = true;
-        warnings.push("truncated".to_string());
     }
 
     Ok(ExtractedDocument {
@@ -152,7 +124,7 @@ pub fn extract(name: &str, mime: &str, data: &str) -> Result<ExtractedDocument, 
         text,
         format: format.label().to_string(),
         pages,
-        truncated,
+        truncated: false,
         warnings,
     })
 }
@@ -161,8 +133,13 @@ fn extract_pdf(bytes: &[u8]) -> Result<(String, Option<usize>, Vec<String>), Str
     let pages = lopdf::Document::load_mem(bytes)
         .ok()
         .map(|document| document.get_pages().len());
-    let text = pdf_extract::extract_text_from_mem(bytes)
-        .map_err(|error| format!("Cannot read PDF: {error}"))?;
+    // The parser can panic on unusual or damaged files. A panic here would
+    // abort the whole command, so it is converted into a normal error.
+    let text = match std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes)) {
+        Ok(Ok(text)) => text,
+        Ok(Err(error)) => return Err(format!("Cannot read PDF: {error}")),
+        Err(_) => return Err("Cannot read PDF: the parser failed on this file".to_string()),
+    };
     let mut warnings = Vec::new();
     if text.trim().chars().count() < 40 {
         warnings.push("scanned".to_string());
@@ -266,21 +243,8 @@ fn extract_epub(bytes: &[u8]) -> Result<(String, Option<usize>, Vec<String>), St
 }
 
 fn open_zip(bytes: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>, String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|error| format!("Cannot open the document archive: {error}"))?;
-    if archive.len() > MAX_ZIP_ENTRIES {
-        return Err("Document archive has too many entries".to_string());
-    }
-    let mut unpacked: u64 = 0;
-    for index in 0..archive.len() {
-        if let Ok(entry) = archive.by_index_raw(index) {
-            unpacked += entry.size();
-            if unpacked > MAX_UNPACKED_BYTES as u64 {
-                return Err("Document archive expands to an unsafe size".to_string());
-            }
-        }
-    }
-    Ok(archive)
+    zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|error| format!("Cannot open the document archive: {error}"))
 }
 
 fn read_zip_entry(bytes: &[u8], name: &str) -> Result<Vec<u8>, String> {
@@ -292,12 +256,11 @@ fn read_zip_entry_from(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     name: &str,
 ) -> Result<Vec<u8>, String> {
-    let entry = archive
+    let mut entry = archive
         .by_name(name)
         .map_err(|_| format!("Missing part in the document: {name}"))?;
     let mut buffer = Vec::new();
     entry
-        .take(MAX_UNPACKED_BYTES as u64)
         .read_to_end(&mut buffer)
         .map_err(|error| format!("Cannot read {name}: {error}"))?;
     Ok(buffer)
