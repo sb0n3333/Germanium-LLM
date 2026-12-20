@@ -827,5 +827,11 @@
   "knowledge.formatsHint": "Підтримувані файли: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML та текстові формати (TXT, Markdown, CSV, JSON, YAML, XML, код тощо).",
   "knowledge.noneSelected": "Бази знань не вибрано",
   "knowledge.selectAll": "Вибрати все",
-  "knowledge.clearSelection": "Очистити"
+  "knowledge.clearSelection": "Очистити",
+  "images.reference": "Референс",
+  "images.referenceHint": "Необов'язкове зображення-референс, якщо модель підтримує редагування зображень.",
+  "images.chooseReference": "Вибрати референс",
+  "images.removeReference": "Видалити референс",
+  "images.referenceTooLarge": "Референс більший за 12 МБ",
+  "images.referenceReadFailed": "Не вдалося прочитати референс"
 }

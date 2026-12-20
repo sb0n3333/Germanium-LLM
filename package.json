@@ -1,7 +1,7 @@
 {
   "name": "germanium",
   "private": true,
-  "version": "0.2.5-1",
+  "version": "0.2.5-2",
   "description": "Germanium — a minimalist local AI chat client",
   "license": "GPL-2.0-or-later",
   "author": "sb0n3",

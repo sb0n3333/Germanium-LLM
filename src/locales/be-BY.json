@@ -827,5 +827,11 @@
   "knowledge.formatsHint": "Падтрымліваюцца файлы: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML і тэкставыя фарматы (TXT, Markdown, CSV, JSON, YAML, XML, код і іншыя).",
   "knowledge.noneSelected": "Базы ведаў не выбраны",
   "knowledge.selectAll": "Выбраць усё",
-  "knowledge.clearSelection": "Ачысціць"
+  "knowledge.clearSelection": "Ачысціць",
+  "images.reference": "Рэфэрэнс",
+  "images.referenceHint": "Неабавязковае выява-рэфэрэнс, калі мадэль падтрымлівае рэдагаванне выяў.",
+  "images.chooseReference": "Выбраць рэфэрэнс",
+  "images.removeReference": "Выдаліць рэфэрэнс",
+  "images.referenceTooLarge": "Рэфэрэнс большы за 12 МБ",
+  "images.referenceReadFailed": "Не ўдалося прачытаць рэфэрэнс"
 }

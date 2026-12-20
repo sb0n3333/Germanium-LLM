@@ -827,5 +827,11 @@
   "knowledge.formatsHint": "Unterstützte Dateien: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML und Textformate (TXT, Markdown, CSV, JSON, YAML, XML, Code und weitere).",
   "knowledge.noneSelected": "Keine Wissensdatenbanken ausgewählt",
   "knowledge.selectAll": "Alle auswählen",
-  "knowledge.clearSelection": "Auswahl aufheben"
+  "knowledge.clearSelection": "Auswahl aufheben",
+  "images.reference": "Referenzbild",
+  "images.referenceHint": "Optionales Bild als Orientierung, wenn das Modell Bildbearbeitung unterstützt.",
+  "images.chooseReference": "Referenz wählen",
+  "images.removeReference": "Referenz entfernen",
+  "images.referenceTooLarge": "Das Referenzbild ist größer als 12 MB",
+  "images.referenceReadFailed": "Das Referenzbild konnte nicht gelesen werden"
 }

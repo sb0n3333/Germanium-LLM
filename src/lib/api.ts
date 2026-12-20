@@ -838,12 +838,16 @@ export const api = {
     model: string,
     prompt: string,
     size: string,
+    reference?: string,
+    referenceName?: string,
   ) =>
     invoke<GeneratedImage>("generate_image", {
       providerId,
       model,
       prompt,
       size,
+      reference,
+      referenceName,
     }),
 
   setConversationPinned: (id: string, pinned: boolean) =>

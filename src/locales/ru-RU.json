@@ -827,5 +827,11 @@
   "knowledge.formatsHint": "Поддерживаются: PDF, DOCX, ODT/ODP, XLS/XLSX/XLSB/ODS, PPTX, EPUB, RTF, HTML и текстовые форматы (TXT, Markdown, CSV, JSON, YAML, XML, код и другие).",
   "knowledge.noneSelected": "Базы знаний не выбраны",
   "knowledge.selectAll": "Выбрать все",
-  "knowledge.clearSelection": "Очистить"
+  "knowledge.clearSelection": "Очистить",
+  "images.reference": "Референс",
+  "images.referenceHint": "Необязательное изображение-референс, если модель поддерживает редактирование изображений.",
+  "images.chooseReference": "Выбрать референс",
+  "images.removeReference": "Удалить референс",
+  "images.referenceTooLarge": "Референс больше 12 МБ",
+  "images.referenceReadFailed": "Не удалось прочитать референс"
 }

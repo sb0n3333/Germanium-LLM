@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Download,
   Image as ImageIcon,
+  ImagePlus,
   Loader2,
   Sparkles,
   X,
@@ -16,6 +17,7 @@ import { VendorLogo } from "./VendorLogo";
 
 const SIZES = ["1024x1024", "1536x1024", "1024x1536", "512x512"];
 const SIZE_RE = /^\d{2,5}x\d{2,5}$/;
+const REFERENCE_MAX_BYTES = 12 * 1024 * 1024;
 
 export function ImageStudio() {
   const { t } = useI18n();
@@ -38,6 +40,9 @@ export function ImageStudio() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<GeneratedImage | null>(null);
+  const [reference, setReference] = useState<string | null>(null);
+  const [referenceName, setReferenceName] = useState("");
+  const referenceInput = useRef<HTMLInputElement>(null);
 
   const imageModels = models.filter(
     (m) =>
@@ -49,6 +54,22 @@ export function ImageStudio() {
   const effectiveSize = size === "custom" ? customSize.trim() : size;
   const sizeValid = size !== "custom" || SIZE_RE.test(effectiveSize);
 
+  const pickReference = (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > REFERENCE_MAX_BYTES) {
+      setError(t("images.referenceTooLarge"));
+      return;
+    }
+    setError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      setReference(String(reader.result));
+      setReferenceName(file.name);
+    };
+    reader.onerror = () => setError(t("images.referenceReadFailed"));
+    reader.readAsDataURL(file);
+  };
+
   const generate = async () => {
     if (!providerId || !model.trim() || !prompt.trim() || !sizeValid) return;
     setBusy(true);
@@ -59,6 +80,8 @@ export function ImageStudio() {
         model.trim(),
         prompt.trim(),
         effectiveSize,
+        reference ?? undefined,
+        reference ? referenceName : undefined,
       );
       setResult(image);
     } catch (e) {
@@ -215,6 +238,47 @@ export function ImageStudio() {
               rows={4}
               className="w-full resize-none rounded-xl border border-[var(--border)] bg-[var(--bg-elev)] px-3 py-2.5 text-[14px] text-[var(--text)] outline-none transition-colors placeholder:text-[var(--text-faint)] focus:border-[var(--accent)]"
             />
+          </Field>
+
+          <Field label={t("images.reference")} hint={t("images.referenceHint")}>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={referenceInput}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  pickReference(e.target.files?.[0]);
+                  e.currentTarget.value = "";
+                }}
+              />
+              <Button onClick={() => referenceInput.current?.click()}>
+                <ImagePlus size={15} />
+                {t("images.chooseReference")}
+              </Button>
+              {reference && (
+                <span className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-elev)] p-1.5 pr-2">
+                  <img
+                    src={reference}
+                    alt={referenceName}
+                    className="h-10 w-10 shrink-0 rounded-lg object-cover"
+                  />
+                  <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--text-muted)]">
+                    {referenceName}
+                  </span>
+                  <IconButton
+                    className="h-6 w-6 shrink-0"
+                    onClick={() => {
+                      setReference(null);
+                      setReferenceName("");
+                    }}
+                    title={t("images.removeReference")}
+                  >
+                    <X size={13} />
+                  </IconButton>
+                </span>
+              )}
+            </div>
           </Field>
 
           <div className="flex flex-wrap items-center gap-3">

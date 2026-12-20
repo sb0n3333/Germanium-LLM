@@ -827,5 +827,11 @@
   "menu.editMessage": "Edit message",
   "knowledge.noneSelected": "No knowledge bases selected",
   "knowledge.selectAll": "Select all",
-  "knowledge.clearSelection": "Clear"
+  "knowledge.clearSelection": "Clear",
+  "images.reference": "Reference image",
+  "images.referenceHint": "Optional image that guides the generation if the model supports image edits.",
+  "images.chooseReference": "Choose reference",
+  "images.removeReference": "Remove reference",
+  "images.referenceTooLarge": "Reference image is larger than 12 MB",
+  "images.referenceReadFailed": "Could not read the reference image"
 }

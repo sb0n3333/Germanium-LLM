@@ -235,7 +235,7 @@ export function Sidebar() {
   return (
     <aside
       className={cx(
-        "ui-sidebar relative flex shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-sidebar)] transition-[margin-left,opacity] duration-200 ease-out motion-reduce:transition-none",
+        "ui-sidebar relative flex min-w-0 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-sidebar)] transition-[margin-left,opacity] duration-200 ease-out motion-reduce:transition-none",
         sidebarCollapsed && "pointer-events-none opacity-0",
       )}
       style={{
@@ -249,27 +249,37 @@ export function Sidebar() {
         className="absolute -right-1 top-0 z-20 h-full w-2 cursor-col-resize"
         title="Resize"
       />
-      <div className="ui-sidebar-header flex h-[52px] items-center gap-2 px-3">
-        <img
-          src="/logo.png"
-          alt="Germanium"
-          className="h-8 w-8 shrink-0 object-contain drop-shadow-[0_1px_2px_rgba(0,0,0,0.5)]"
-          draggable={false}
-        />
-        <span className="text-[14.5px] font-semibold tracking-tight">
-          Germanium
-        </span>
-        <div className="flex-1" />
-        <IconButton onClick={toggleSidebar} title={t("nav.hideSidebar")}>
+      <div className="ui-sidebar-header flex h-[52px] min-w-0 items-center gap-1.5 overflow-hidden px-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <img
+            src="/logo.png"
+            alt="Germanium"
+            className="h-8 w-8 shrink-0 object-contain drop-shadow-[0_1px_2px_rgba(0,0,0,0.5)]"
+            draggable={false}
+          />
+          <span className="min-w-0 truncate text-[14.5px] font-semibold tracking-tight">
+            Germanium
+          </span>
+        </div>
+        <IconButton
+          className="h-7 w-7"
+          onClick={toggleSidebar}
+          title={t("nav.hideSidebar")}
+        >
           <PanelLeftClose size={17} />
         </IconButton>
         <IconButton
+          className="h-7 w-7"
           onClick={() => void api.trayToggle()}
           title={t("nav.tray")}
         >
           <Minimize2 size={16} />
         </IconButton>
-        <IconButton onClick={() => void newConversation()} title={t("nav.newChat")}>
+        <IconButton
+          className="h-7 w-7"
+          onClick={() => void newConversation()}
+          title={t("nav.newChat")}
+        >
           <Plus size={18} />
         </IconButton>
       </div>
